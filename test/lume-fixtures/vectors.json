@@ -1,0 +1,61 @@
+{
+  "note": "Shared test vectors (design §12). App and site tests assert the same values.",
+  "base32lower": [
+    {
+      "bytes_hex": "",
+      "out": ""
+    },
+    {
+      "bytes_hex": "66",
+      "out": "my"
+    },
+    {
+      "bytes_hex": "666f6f626172",
+      "out": "mzxw6ytboi"
+    }
+  ],
+  "slug": [
+    {
+      "platform": "twitch",
+      "user_id": "40213377",
+      "input": "ezs-lume:twitch:40213377",
+      "slug": "ixdubqjc"
+    },
+    {
+      "platform": "youtube",
+      "user_id": "UCabcdefghijklmnopqrstuv",
+      "input": "ezs-lume:youtube:UCabcdefghijklmnopqrstuv",
+      "slug": "j5mlyid6"
+    },
+    {
+      "platform": "kick",
+      "user_id": "123456",
+      "input": "ezs-lume:kick:123456",
+      "slug": "xewgjg3h"
+    },
+    {
+      "platform": "tiktok",
+      "user_id": "6890000000000000001",
+      "input": "ezs-lume:tiktok:6890000000000000001",
+      "slug": "elgvxxti"
+    },
+    {
+      "platform": "twitch",
+      "user_id": "ana_rpg",
+      "input": "ezs-lume:twitch:ana_rpg",
+      "slug": "546szorw"
+    }
+  ],
+  "channel": [
+    {
+      "sub": "3f1c2a9e-5b7d-4c11-9a0e-2d6b8f4e1a77",
+      "input": "ezs-ch:3f1c2a9e-5b7d-4c11-9a0e-2d6b8f4e1a77",
+      "channel": "lfjstnsvg2"
+    },
+    {
+      "sub": "user_1",
+      "input": "ezs-ch:user_1",
+      "channel": "me3k77wwst"
+    }
+  ]
+}

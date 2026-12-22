@@ -9,7 +9,9 @@
   },
   "scripts": {
     "start": "node src/index.js",
-    "test": "node --test \"test/*.test.js\""
+    "test": "node --test \"test/*.test.js\"",
+    "fake-app": "node scripts/fake-app.mjs",
+    "fake-page": "node scripts/fake-page.mjs"
   },
   "dependencies": {
     "tiktok-live-connector": "2.4.0",

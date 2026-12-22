@@ -1,0 +1,35 @@
+{
+  "hero_id": "9a1d-hero-bia",
+  "season": 1,
+  "rev": 1766400200000,
+  "name": "Bia",
+  "accounts": [
+    { "platform": "kick", "user_id": "123456", "name": "Bia" },
+    { "platform": "youtube", "user_id": "UCabcdefghijklmnopqrstuv", "name": "Bia YT" }
+  ],
+  "present": true,
+  "alive": true,
+  "meditating": true,
+  "class": "samurai",
+  "tier": 0,
+  "title": "Rōnin",
+  "level": 5,
+  "xp": 40,
+  "xp_next": 300,
+  "gold": 30,
+  "essence": 0,
+  "cores": [0, 0, 0],
+  "attributes": {
+    "for": { "points": 3, "next_cost": 4, "cap": 64 },
+    "vit": { "points": 1, "next_cost": 2, "cap": 64 },
+    "def": { "points": 1, "next_cost": 2, "cap": 64 },
+    "agi": { "points": 0, "next_cost": 1, "cap": 64 },
+    "sorte": { "points": 0, "next_cost": 1, "cap": 64 },
+    "sab": { "points": 0, "next_cost": 1, "cap": 64 }
+  },
+  "attr_order": ["for", "vit", "def", "agi", "sorte", "sab"],
+  "worn": [],
+  "bag": [],
+  "set_bonus": null,
+  "full_set": null
+}

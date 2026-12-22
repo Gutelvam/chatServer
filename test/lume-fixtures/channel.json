@@ -1,0 +1,35 @@
+{
+  "kind": "channel",
+  "proto": 1,
+  "app_version": "0.1.98",
+  "name": "Gutelvam",
+  "platforms": [{ "platform": "twitch", "name": "gutelvam", "url": "https://twitch.tv/gutelvam", "live": true }],
+  "panel_on": true,
+  "game_on": true,
+  "running": true,
+  "paused": false,
+  "live_open": true,
+  "plan": "free",
+  "english": false,
+  "prefix": "!",
+  "season": 1,
+  "zone": 4,
+  "wave": 7,
+  "heroes_present": 12,
+  "classes_open": ["samurai", "ninja", "suzunari"],
+  "forge_ilvl": 40,
+  "inventory_cap": 60,
+  "forge_catalog": {
+    "samurai": [
+      {
+        "slot": "helm",
+        "base": "kurogane",
+        "name_pt": "Kurogane",
+        "name_en": "Kurogane",
+        "rarities": [{ "rarity": "epic", "essence": 280, "cores": null }]
+      }
+    ],
+    "ninja": [],
+    "suzunari": []
+  }
+}

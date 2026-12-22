@@ -1,0 +1,760 @@
+// "Meu Lume" on the relay: a fake streamer app and fake viewer pages against the real relay.
+// Tokens are signed here with a test Ed25519 key, so nothing reaches the accounts API.
+import assert from 'node:assert/strict';
+import { generateKeyPairSync, sign } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, test } from 'node:test';
+import WebSocket from 'ws';
+
+import { createLume } from '../src/lume/http.js';
+import { LIMITS, UNLOCK_SCOPE } from '../src/lume/hub.js';
+import { base32lower, channelKey, slugOf } from '../src/lume/ids.js';
+import { createRelay } from '../src/server.js';
+import { Store } from '../src/store.js';
+
+const fixture = (name) => JSON.parse(readFileSync(new URL(`./lume-fixtures/${name}`, import.meta.url), 'utf8'));
+const CHANNEL = fixture('channel.json');
+const ANA = fixture('hero-ana.json');
+const BIA = fixture('hero-bia.json');
+const VECTORS = fixture('vectors.json');
+
+const ORIGIN = 'https://ezstreams.pro';
+const SUB_A = '3f1c2a9e-5b7d-4c11-9a0e-2d6b8f4e1a77';
+const SUB_B = 'user_1';
+const CH_A = channelKey(SUB_A);
+const CH_B = channelKey(SUB_B);
+const ANA_ACC = { platform: 'twitch', user_id: '40213377' };
+
+const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+const KID = 'acc-test-1';
+const KEYS = [{ kid: KID, x: publicKey.export({ format: 'jwk' }).x }];
+
+let offset = 0;
+const now = () => Date.now() + offset;
+
+function token({ sub = SUB_A, expIn = 900, aud = ['ezs-api', 'ezs-gateway', 'ezs-relay'], env = 'prod', typ = 'at+jwt', kid = KID, key = privateKey } = {}) {
+  const enc = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+  const iat = Math.floor(now() / 1000);
+  const head = enc({ alg: 'EdDSA', typ, kid });
+  const body = enc({ iss: 'ezs-accounts', aud, sub, did: '00000000-0000-4000-8000-000000000001', env, iat, exp: iat + expIn });
+  return `${head}.${body}.${sign(null, Buffer.from(`${head}.${body}`), key).toString('base64url')}`;
+}
+
+let dir;
+let relay;
+let lume;
+let base;
+let wsBase;
+const open = [];
+const logs = [];
+
+async function start({ actionTimeoutMs = 8000 } = {}) {
+  offset = 0;
+  dir = mkdtempSync(join(tmpdir(), 'lume-'));
+  const probe = createServer();
+  await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const { port } = probe.address();
+  await new Promise((resolve) => probe.close(resolve));
+  base = `http://127.0.0.1:${port}`;
+  wsBase = `ws://127.0.0.1:${port}`;
+  logs.length = 0;
+  const log = { error: (line) => logs.push(line), log: (line) => logs.push(line) };
+  lume = createLume({ publicUrl: base, dataDir: dir, keys: KEYS, now, actionTimeoutMs, dev: true, log });
+  relay = createRelay({ publicUrl: base, store: new Store(dir, 'ab'.repeat(32)), kick: null, rooms: null, lume });
+  await new Promise((resolve) => relay.server.listen(port, '127.0.0.1', resolve));
+}
+
+afterEach(async () => {
+  for (const socket of open.splice(0)) socket.terminate();
+  await relay?.close();
+  relay = null;
+  if (dir) rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
+
+async function until(what, done, ms = 3000) {
+  const started = Date.now();
+  while (!done()) {
+    assert.ok(Date.now() - started < ms, `timed out: ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+/** A connected fake app: `send`, `got` (frames), `next(kind)`. */
+async function app(tok = token()) {
+  const socket = new WebSocket(`${wsBase}/lume/v1/app`, { headers: { Authorization: `Bearer ${tok}` } });
+  open.push(socket);
+  const got = [];
+  const closed = { code: null };
+  socket.on('message', (data) => got.push(JSON.parse(data.toString())));
+  socket.on('close', (code) => (closed.code = code));
+  await new Promise((resolve, reject) => {
+    socket.on('open', resolve);
+    socket.on('unexpected-response', (_, res) => reject(Object.assign(new Error('refused'), { status: res.statusCode })));
+    socket.on('error', reject);
+  });
+  const next = async (kind, after = 0) => {
+    await until(`app gets ${kind}`, () => got.slice(after).some((f) => f.kind === kind));
+    return got.slice(after).filter((f) => f.kind === kind).at(-1);
+  };
+  await next('hello');
+  return { socket, got, closed, next, send: (frame) => socket.send(JSON.stringify(frame)) };
+}
+
+/** A viewer page socket. */
+async function page(account = ANA_ACC, { cookie = null, origin = ORIGIN, ip = '10.0.0.9' } = {}) {
+  const headers = { Origin: origin, 'Fly-Client-IP': ip };
+  if (cookie) headers.Cookie = cookie;
+  const socket = new WebSocket(
+    `${wsBase}/lume/v1/socket?platform=${account.platform}&user_id=${encodeURIComponent(account.user_id)}`,
+    { headers },
+  );
+  open.push(socket);
+  const got = [];
+  socket.on('message', (data) => got.push(JSON.parse(data.toString())));
+  await new Promise((resolve, reject) => {
+    socket.on('open', resolve);
+    socket.on('unexpected-response', (_, res) => reject(Object.assign(new Error('refused'), { status: res.statusCode })));
+    socket.on('error', reject);
+  });
+  await until('page gets viewer', () => got.some((f) => f.kind === 'viewer'));
+  return { socket, got, has: (kind) => got.filter((f) => f.kind === kind) };
+}
+
+async function api(method, path, { body, cookie, origin = ORIGIN, xlume = true, ip = '10.0.0.1' } = {}) {
+  const headers = { 'Fly-Client-IP': ip };
+  if (origin) headers.Origin = origin;
+  if (xlume) headers['X-Lume'] = '1';
+  if (cookie) headers.Cookie = cookie;
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const res = await fetch(`${base}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  const text = await res.text();
+  return { status: res.status, body: text ? JSON.parse(text) : null, cookies: res.headers.getSetCookie(), headers: res.headers };
+}
+
+const cookieValue = (cookies, name) => {
+  const found = cookies.find((c) => c.startsWith(`${name}=`));
+  return found ? found.split(';')[0] : null;
+};
+
+/** Page starts an unlock, the app claims it as `account`, the page polls: returns the cookie. */
+async function unlock(theApp, account = ANA_ACC, { cookie = null, ip = '10.0.0.2' } = {}) {
+  const started = await api('POST', '/lume/v1/unlock', { cookie, ip });
+  assert.equal(started.status, 200);
+  assert.match(started.body.code, /^\d{6}$/);
+  const pending = cookieValue(started.cookies, 'ezs_lume_unlock');
+  const req = `r${Math.random()}`;
+  const after = theApp.got.length;
+  theApp.send({ kind: 'claim', req, code: started.body.code, ...account, name: 'ana_rpg' });
+  const result = await theApp.next('claim_result', after);
+  assert.deepEqual(result, { kind: 'claim_result', req, ok: true });
+  offset += 2000;
+  const done = await api('GET', '/lume/v1/unlock', { cookie: [pending, cookie].filter(Boolean).join('; '), ip });
+  assert.equal(done.body.state, 'done');
+  return { cookie: cookieValue(done.cookies, 'ezs_lume') ?? cookie, me: done.body.me, poll: done };
+}
+
+async function heroIn(theApp, hero = ANA, status = CHANNEL) {
+  theApp.send(status);
+  theApp.send({ kind: 'hero', hero });
+  // A round trip proves the relay handled both frames.
+  const after = theApp.got.length;
+  theApp.send({ kind: 'sessions_query', req: 'sync', accounts: [ANA_ACC] });
+  await theApp.next('sessions', after);
+}
+
+const act = (cookie, action, { channel = CH_A, hero = ANA.hero_id, ip } = {}) =>
+  api('POST', '/lume/v1/action', { cookie, ip, body: { channel, hero_id: hero, rev: 1, action } });
+
+const EQUIP = { type: 'equip', bag: 1, fp: '0011223344556677' };
+
+// ---------------------------------------------------------------------------------------------
+
+test('ids match the shared vectors and RFC 4648', () => {
+  for (const v of VECTORS.base32lower) assert.equal(base32lower(Buffer.from(v.bytes_hex, 'hex')), v.out);
+  for (const v of VECTORS.slug) assert.equal(slugOf(v.platform, v.user_id), v.slug);
+  for (const v of VECTORS.channel) assert.equal(channelKey(v.sub), v.channel);
+  assert.equal(slugOf('twitch', '40213377'), 'ixdubqjc');
+  assert.equal(UNLOCK_SCOPE, 'channel');
+});
+
+test('the app signs in with an access token for ezs-relay, and only that', async () => {
+  await start();
+  const refused = async (tok) => {
+    await assert.rejects(app(tok), (e) => e.status === 401);
+  };
+  await refused('nope');
+  await refused(token({ aud: ['ezs-api'] }));
+  await refused(token({ env: 'dev' }));
+  await refused(token({ typ: 'JWT' }));
+  await refused(token({ kid: 'unknown' }));
+  await refused(token({ expIn: -120 }));
+  await refused(token({ key: generateKeyPairSync('ed25519').privateKey }));
+  const a = await app();
+  const hello = a.got[0];
+  assert.equal(hello.kind, 'hello');
+  assert.equal(hello.proto, 1);
+  assert.equal(hello.channel, CH_A);
+  assert.equal(hello.stored_heroes, 0);
+  assert.ok(Math.abs(hello.server_ms - now()) < 5000);
+  // Refresh: same account works, another account is refused.
+  a.send({ kind: 'auth', token: token() });
+  const ok = await a.next('auth_ok');
+  assert.ok(ok.exp_ms > now());
+  const after = a.got.length;
+  a.send({ kind: 'auth', token: token({ sub: SUB_B }) });
+  assert.equal((await a.next('error', after)).about, 'auth');
+});
+
+test('a newer app of the same channel replaces the older (4409); an expired token closes 4401', async () => {
+  await start();
+  const first = await app();
+  const second = await app();
+  await until('first closed', () => first.closed.code === 4409);
+  assert.equal(second.socket.readyState, WebSocket.OPEN);
+  offset += 17 * 60 * 1000;
+  lume.hub.tick();
+  await until('second closed', () => second.closed.code === 4401);
+});
+
+test('snapshots are stored, pushed to open pages, and shown offline after the app leaves', async () => {
+  await start();
+  const visitor = await page();
+  assert.deepEqual(visitor.has('viewer')[0].channels, []);
+  assert.equal(visitor.has('hello')[0].me, null);
+  const a = await app();
+  a.send(CHANNEL);
+  a.send({ kind: 'hero', hero: ANA });
+  await until('hero pushed', () => visitor.has('hero').length === 1);
+  const pushed = visitor.has('hero')[0];
+  assert.equal(pushed.channel, CH_A);
+  assert.deepEqual(pushed.hero, ANA);
+  // The app is told the page is watching that hero.
+  await until('watch', () => a.got.some((f) => f.kind === 'watch' && f.hero_ids.includes(ANA.hero_id)));
+
+  const view = await api('GET', `/lume/v1/viewer/twitch/40213377`);
+  assert.equal(view.status, 200);
+  assert.equal(view.headers.get('cache-control'), 'no-store');
+  assert.equal(view.headers.get('access-control-allow-origin'), ORIGIN);
+  assert.equal(view.body.slug, slugOf('twitch', '40213377'));
+  assert.equal(view.body.name, 'ana_rpg');
+  assert.equal(view.body.private, false);
+  assert.equal(view.body.me, null);
+  const [ch] = view.body.channels;
+  assert.equal(ch.channel, CH_A);
+  assert.equal(ch.online, true);
+  assert.equal(ch.status.live_open, true);
+  assert.equal('english' in ch.status, false);
+  assert.equal('kind' in ch.status, false);
+  assert.deepEqual(ch.hero, ANA);
+  assert.equal(ch.banned, false);
+
+  const short = await api('GET', `/lume/v1/short/${slugOf('twitch', '40213377')}`);
+  assert.deepEqual(short.body, ANA_ACC);
+  assert.equal((await api('GET', '/lume/v1/short/aaaaaaaa')).status, 404);
+  // An unknown account looks just like one with nothing.
+  const unknown = await api('GET', '/lume/v1/viewer/kick/999');
+  assert.deepEqual(unknown.body.channels, []);
+  assert.equal(unknown.body.name, '');
+
+  // An older snapshot arriving late is ignored.
+  a.send({ kind: 'hero', hero: { ...ANA, rev: ANA.rev - 1, level: 1 } });
+  a.send({ kind: 'hero', hero: { ...ANA, rev: ANA.rev + 1, level: 35 } });
+  await until('newer pushed', () => visitor.has('hero').length === 2);
+  assert.equal(visitor.has('hero')[1].hero.level, 35);
+
+  a.socket.close();
+  await until('offline pushed', () => visitor.has('channel').some((f) => f.online === false));
+  const offline = visitor.has('channel').find((f) => f.online === false);
+  assert.equal(offline.status.zone, 4);
+  const later = await api('GET', `/lume/v1/viewer/twitch/40213377`);
+  assert.equal(later.body.channels[0].online, false);
+  assert.equal(later.body.channels[0].hero.level, 35);
+
+  const back = await app();
+  assert.equal(back.got[0].stored_heroes, 1);
+});
+
+test('bad, oversized and flooding frames get an error, not a crash', async () => {
+  await start();
+  const a = await app();
+  a.socket.send('not json');
+  assert.equal((await a.next('error')).code, 'bad_frame');
+  let after = a.got.length;
+  a.send({ kind: 'hero', hero: { ...ANA, accounts: [] } });
+  assert.equal((await a.next('error', after)).about, 'hero');
+  after = a.got.length;
+  a.send({ kind: 'channel', proto: 1, pad: 'x'.repeat(LIMITS.maxFrameBytes) });
+  assert.equal((await a.next('error', after)).code, 'too_big');
+  after = a.got.length;
+  a.send({ kind: 'something_new' });
+  for (let i = 0; i < 80; i += 1) a.send(CHANNEL);
+  const limited = await a.next('error', after);
+  assert.equal(limited.code, 'rate_limited');
+  assert.equal(limited.about, 'channel');
+});
+
+test('unlock: code on the page, !painel in chat, cookie on the next poll', async () => {
+  await start();
+  const a = await app();
+  await heroIn(a);
+  // CSRF: a write needs an allowed origin and X-Lume.
+  assert.equal((await api('POST', '/lume/v1/unlock', { xlume: false })).body.code, 'bad_request');
+  assert.equal((await api('POST', '/lume/v1/unlock', { origin: 'https://evil.example' })).status, 400);
+
+  const started = await api('POST', '/lume/v1/unlock', { ip: '10.0.0.3' });
+  assert.equal(started.body.expires_in_ms, 300000);
+  const pendingCookie = started.cookies.find((c) => c.startsWith('ezs_lume_unlock='));
+  assert.match(pendingCookie, /Path=\/lume\/v1; Max-Age=300; HttpOnly; SameSite=Lax/);
+  const pending = pendingCookie.split(';')[0];
+  assert.equal((await api('GET', '/lume/v1/unlock', { cookie: pending })).body.state, 'waiting');
+  // Polled too soon.
+  assert.equal((await api('GET', '/lume/v1/unlock', { cookie: pending })).status, 429);
+
+  a.send({ kind: 'claim', req: 'bad', code: '000000' === started.body.code ? '000001' : '000000', ...ANA_ACC, name: 'x' });
+  assert.equal((await a.next('claim_result')).code, 'bad_code');
+  let after = a.got.length;
+  a.send({ kind: 'claim', req: 'r1', code: started.body.code, ...ANA_ACC, name: 'ana_rpg' });
+  assert.deepEqual(await a.next('claim_result', after), { kind: 'claim_result', req: 'r1', ok: true });
+  // One use only.
+  after = a.got.length;
+  a.send({ kind: 'claim', req: 'r2', code: started.body.code, ...ANA_ACC, name: 'ana_rpg' });
+  assert.equal((await a.next('claim_result', after)).code, 'bad_code');
+
+  offset += 2000;
+  const done = await api('GET', '/lume/v1/unlock', { cookie: pending });
+  assert.equal(done.body.state, 'done');
+  const session = done.cookies.find((c) => c.startsWith('ezs_lume='));
+  assert.match(session, /^ezs_lume=[A-Za-z0-9_-]{43}; Path=\/lume\/v1; Max-Age=7776000; HttpOnly; SameSite=Lax$/);
+  assert.ok(done.cookies.some((c) => c.startsWith('ezs_lume_unlock=;') && c.includes('Max-Age=0')));
+  const me = done.body.me;
+  assert.equal(me.platform, 'twitch');
+  assert.equal(me.user_id, '40213377');
+  assert.equal(me.name, 'ana_rpg');
+  assert.match(me.sid, /^[0-9a-f]{12}$/);
+  assert.equal(me.forge_from_ms, me.created_ms + 10 * 60 * 1000);
+  assert.deepEqual(me.channels, [CH_A]);
+  // Only the hash is stored.
+  const raw = session.split(';')[0].slice('ezs_lume='.length);
+  assert.equal(JSON.stringify(lume.db.sessionsOf('twitch', '40213377')).includes(raw), false);
+  // An expired code reads "expired".
+  const late = await api('POST', '/lume/v1/unlock', { ip: '10.0.0.4' });
+  offset += 6 * 60 * 1000;
+  const lateCookie = cookieValue(late.cookies, 'ezs_lume_unlock');
+  assert.equal((await api('GET', '/lume/v1/unlock', { cookie: lateCookie })).body.state, 'expired');
+
+  const view = await api('GET', '/lume/v1/viewer/twitch/40213377', { cookie: session.split(';')[0] });
+  assert.equal(view.body.me.sid, me.sid);
+});
+
+test('unlock start and claims are rate limited', async () => {
+  await start();
+  for (let i = 0; i < 5; i += 1) assert.equal((await api('POST', '/lume/v1/unlock', { ip: '10.9.9.9' })).status, 200);
+  const sixth = await api('POST', '/lume/v1/unlock', { ip: '10.9.9.9' });
+  assert.equal(sixth.status, 429);
+  assert.equal(sixth.body.code, 'rate_limited');
+  assert.ok(sixth.body.retry_after_ms > 0);
+  const a = await app();
+  for (let i = 0; i < 10; i += 1) {
+    const after = a.got.length;
+    a.send({ kind: 'claim', req: `b${i}`, code: 'abcdef', ...ANA_ACC, name: 'x' });
+    assert.equal((await a.next('claim_result', after)).code, 'bad_code');
+  }
+  const after = a.got.length;
+  a.send({ kind: 'claim', req: 'b11', code: 'abcdef', ...ANA_ACC, name: 'x' });
+  assert.equal((await a.next('claim_result', after)).code, 'rate_limited');
+});
+
+test('at most 3 sessions per account: the least recently used is revoked and its page told', async () => {
+  await start();
+  const a = await app();
+  await heroIn(a);
+  const first = await unlock(a, ANA_ACC, { ip: '10.0.1.1' });
+  const firstPage = await page(ANA_ACC, { cookie: first.cookie });
+  assert.equal(firstPage.has('hello')[0].me.sid, first.me.sid);
+  offset += 120_000;
+  await unlock(a, ANA_ACC, { ip: '10.0.1.2' });
+  offset += 120_000;
+  await unlock(a, ANA_ACC, { ip: '10.0.1.3' });
+  offset += 120_000;
+  const fourth = await unlock(a, ANA_ACC, { ip: '10.0.1.4' });
+  await until('revoked pushed', () => firstPage.has('session').length === 1);
+  assert.deepEqual(firstPage.has('session')[0], { kind: 'session', state: 'revoked' });
+  const list = await api('GET', '/lume/v1/sessions', { cookie: fourth.cookie });
+  assert.equal(list.body.sessions.length, 3);
+  assert.equal(list.body.sessions.filter((s) => s.current).length, 1);
+  assert.ok(list.body.sessions.every((s) => s.ua && !('hash' in s)));
+  assert.equal((await act(first.cookie, EQUIP)).body.code, 'session_revoked');
+});
+
+test('revoke from chat (!painel sair) ends every session of those accounts and tells open pages', async () => {
+  await start();
+  const a = await app();
+  await heroIn(a);
+  const s = await unlock(a);
+  const p = await page(ANA_ACC, { cookie: s.cookie });
+  let after = a.got.length;
+  a.send({ kind: 'sessions_query', req: 'q', accounts: [ANA_ACC] });
+  const sessions = await a.next('sessions', after);
+  assert.equal(sessions.sessions.length, 1);
+  assert.equal(sessions.sessions[0].sid, s.me.sid);
+  assert.equal(sessions.sessions[0].here, true);
+  assert.equal(JSON.stringify(sessions).includes(s.cookie.split('=')[1]), false);
+  after = a.got.length;
+  a.send({ kind: 'revoke', req: 'x', accounts: [ANA_ACC, { platform: 'kick', user_id: '1' }] });
+  assert.deepEqual(await a.next('revoke_result', after), { kind: 'revoke_result', req: 'x', revoked: 1 });
+  await until('page told', () => p.has('session').length === 1);
+  const refused = await act(s.cookie, EQUIP);
+  assert.equal(refused.status, 401);
+  assert.equal(refused.body.code, 'session_revoked');
+  assert.equal(refused.body.text_pt, 'Este navegador foi desligado. Desbloqueie de novo para mexer.');
+});
+
+test('actions: forwarded to the app with who asked, and the answer comes back as the body', async () => {
+  await start();
+  const a = await app();
+  await heroIn(a);
+  const s = await unlock(a);
+  const pending = act(s.cookie, { type: 'up', buy: [{ attr: 'for', qty: 3 }, { attr: 'agi', qty: 2 }] });
+  const forwarded = await a.next('action');
+  assert.match(forwarded.id, /^[0-9a-f]{12}$/);
+  assert.equal(forwarded.hero_id, ANA.hero_id);
+  assert.deepEqual(forwarded.as, ANA_ACC);
+  assert.deepEqual(forwarded.session, { sid: s.me.sid, created_ms: s.me.created_ms, claimed_here: true });
+  assert.equal(forwarded.rev, 1);
+  assert.deepEqual(forwarded.action, { type: 'up', buy: [{ attr: 'for', qty: 3 }, { attr: 'agi', qty: 2 }] });
+  a.send({ kind: 'action_result', id: forwarded.id, ok: true, text_pt: '+3 FOR', text_en: '+3 STR', rev: 2, quote: null });
+  const answer = await pending;
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.body, { ok: true, text_pt: '+3 FOR', text_en: '+3 STR', rev: 2, quote: null });
+
+  // A game refusal keeps the app's code and texts.
+  offset += 2000;
+  const second = act(s.cookie, EQUIP);
+  const f2 = await a.next('action', a.got.indexOf(forwarded) + 1);
+  a.send({ kind: 'action_result', id: f2.id, ok: false, code: 'not_in_battle', text_pt: 'x', text_en: 'y', rev: 2 });
+  const refused = await second;
+  assert.equal(refused.status, 200);
+  assert.equal(refused.body.code, 'not_in_battle');
+});
+
+test('every relay refusal, in order, with pt-BR and en texts', async () => {
+  await start();
+  const a = await app();
+  await heroIn(a);
+  a.send({ kind: 'hero', hero: BIA });
+  const s = await unlock(a);
+  const ip = () => `10.1.${Math.floor(Math.random() * 250)}.${Math.floor(Math.random() * 250)}`;
+  const check = async (res, status, code) => {
+    assert.equal(res.status, status, `${code}: ${JSON.stringify(res.body)}`);
+    assert.equal(res.body.ok, false);
+    assert.equal(res.body.code, code);
+    assert.ok(res.body.text_pt && res.body.text_en, code);
+    offset += 1100;
+  };
+  const send = (cookie, action, extra) => act(cookie, action, { ip: ip(), ...extra });
+
+  await check(await api('POST', '/lume/v1/action', { cookie: s.cookie, body: { channel: CH_A } }), 400, 'bad_request');
+  await check(await send(s.cookie, { type: 'up', buy: [{ attr: 'for', qty: 1 }, { attr: 'for', qty: 1 }] }), 400, 'bad_request');
+  await check(await send(s.cookie, { type: 'equip', bag: 1, fp: 'XYZ' }), 400, 'bad_request');
+  await check(await send(s.cookie, { type: 'jogar' }), 400, 'bad_request');
+  await check(await api('POST', '/lume/v1/action', { cookie: s.cookie, xlume: false, body: {} }), 400, 'bad_request');
+  await check(await send(null, EQUIP), 401, 'not_signed_in');
+  await check(await send('ezs_lume=forged', EQUIP), 401, 'session_revoked');
+  await check(await send(s.cookie, EQUIP, { hero: BIA.hero_id }), 403, 'not_owner');
+  await check(await send(s.cookie, EQUIP, { hero: 'no-such-hero' }), 403, 'not_owner');
+
+  // Per-channel unlock: the same hero in channel B needs an unlock typed in channel B.
+  const b = await app(token({ sub: SUB_B }));
+  await heroIn(b);
+  const other = await send(s.cookie, EQUIP, { channel: CH_B });
+  await check(other, 403, 'not_unlocked_here');
+  assert.match(other.body.text_pt, /!painel/);
+  assert.match(other.body.text_en, /!panel/);
+
+  const status = async (changes) => {
+    a.send({ ...CHANNEL, ...changes });
+    const after = a.got.length;
+    a.send({ kind: 'sessions_query', req: 'sync', accounts: [ANA_ACC] });
+    await a.next('sessions', after);
+  };
+  await status({ proto: 0 });
+  await check(await send(s.cookie, EQUIP), 200, 'old_app');
+  await status({ panel_on: false });
+  await check(await send(s.cookie, EQUIP), 200, 'panel_off');
+  await status({ game_on: false });
+  await check(await send(s.cookie, EQUIP), 200, 'game_off');
+  await status({ running: false });
+  await check(await send(s.cookie, EQUIP), 200, 'game_off');
+  await status({ live_open: false });
+  const closed = await send(s.cookie, EQUIP);
+  await check(closed, 200, 'live_closed');
+  assert.equal(closed.body.text_pt, 'A live não está aberta no momento.');
+  assert.equal(closed.body.text_en, "The live isn't open right now.");
+  // Live closed refuses every action type, the page stays viewable.
+  for (const action of [
+    { type: 'up', buy: [{ attr: 'agi', qty: 1 }] },
+    { type: 'class', class: 'samurai' },
+    { type: 'forge_quote', ask: { mode: 'recycle', bag: 1, fp: '0011223344556677' } },
+    { type: 'forge_confirm', quote_id: 'q_1', typed: 'DESFAZER' },
+  ]) {
+    await check(await send(s.cookie, action), 200, 'live_closed');
+  }
+  const view = await api('GET', '/lume/v1/viewer/twitch/40213377', { cookie: s.cookie });
+  assert.equal(view.body.channels.find((c) => c.channel === CH_A).status.live_open, false);
+  assert.deepEqual(view.body.channels.find((c) => c.channel === CH_A).hero, ANA);
+  await status({});
+
+  // New browser: forge confirmations wait 10 minutes.
+  const young = await send(s.cookie, { type: 'forge_confirm', quote_id: 'q_7f3a9c21', typed: 'DESFAZER' });
+  await check(young, 403, 'too_new');
+  assert.ok(young.body.retry_after_ms > 8 * 60 * 1000 && young.body.retry_after_ms <= 10 * 60 * 1000);
+  assert.match(young.body.text_pt, /liberam em \d+ min/);
+
+  // Banned: tombstone; the owner sees "banned", visitors don't see the channel.
+  b.send({ kind: 'hero_gone', hero_id: ANA.hero_id, reason: 'banned' });
+  await until('tombstone', () => lume.db.hero(CH_B, ANA.hero_id)?.banned);
+  await check(await send(s.cookie, EQUIP, { channel: CH_B }), 403, 'banned');
+
+  a.socket.close();
+  await until('app gone', () => lume.hub.stats().apps === 1);
+  await check(await send(s.cookie, EQUIP), 200, 'channel_offline');
+  // No log line holds a name, an id or a code.
+  for (const line of logs) assert.doesNotMatch(line, /40213377|ana_rpg/);
+});
+
+test('forge confirmations go through after 10 minutes; bursts are rate limited', async () => {
+  await start();
+  const a = await app();
+  await heroIn(a);
+  const s = await unlock(a);
+  offset += 10 * 60 * 1000 + 1;
+  const confirm = act(s.cookie, { type: 'forge_confirm', quote_id: 'q_7f3a9c21', typed: 'DESFAZER' });
+  const f = await a.next('action');
+  assert.equal(f.action.type, 'forge_confirm');
+  assert.equal(f.action.typed, 'DESFAZER');
+  // Same second: refused without reaching the app.
+  const quick = await act(s.cookie, EQUIP);
+  assert.equal(quick.status, 429);
+  assert.equal(quick.body.code, 'rate_limited');
+  assert.ok(quick.body.retry_after_ms > 0 && quick.body.retry_after_ms <= 1000);
+  assert.equal(a.got.filter((x) => x.kind === 'action').length, 1);
+  a.send({ kind: 'action_result', id: f.id, ok: true, text_pt: 'ok', text_en: 'ok', rev: 3, quote: null });
+  assert.equal((await confirm).status, 200);
+  // 20 per minute per hero.
+  for (let i = 0; i < 19; i += 1) {
+    offset += 1001;
+    const p = act(s.cookie, EQUIP);
+    const before = a.got.filter((x) => x.kind === 'action').length;
+    await until('forwarded', () => a.got.filter((x) => x.kind === 'action').length > before);
+    const fwd = a.got.filter((x) => x.kind === 'action').at(-1);
+    a.send({ kind: 'action_result', id: fwd.id, ok: true, text_pt: '', text_en: '', rev: 4, quote: null });
+    await p;
+  }
+  offset += 1001;
+  const over = await act(s.cookie, EQUIP);
+  assert.equal(over.body.code, 'rate_limited');
+});
+
+test('no answer in time: the page hears no_answer and a late result is dropped', async () => {
+  await start({ actionTimeoutMs: 150 });
+  const a = await app();
+  await heroIn(a);
+  const s = await unlock(a);
+  const res = act(s.cookie, EQUIP);
+  const f = await a.next('action');
+  const answer = await res;
+  assert.equal(answer.body.code, 'no_answer');
+  assert.equal(answer.body.text_pt, 'Sem resposta do jogo. Confira em instantes antes de tentar de novo.');
+  a.send({ kind: 'action_result', id: f.id, ok: true, text_pt: '', text_en: '', rev: 1, quote: null });
+  // The app going away mid-action answers at once.
+  offset += 2000;
+  const second = act(s.cookie, EQUIP);
+  await until('second forwarded', () => a.got.filter((x) => x.kind === 'action').length === 2);
+  a.socket.terminate();
+  assert.equal((await second).body.code, 'no_answer');
+  assert.equal(lume.hub.stats().waiting, 0);
+});
+
+test('per-channel unlock: unlocking again in channel B adds it to the same browser session', async () => {
+  await start();
+  const a = await app();
+  await heroIn(a);
+  const b = await app(token({ sub: SUB_B }));
+  await heroIn(b);
+  const s = await unlock(a);
+  assert.deepEqual(s.me.channels, [CH_A]);
+  offset += 2000;
+  const again = await unlock(b, ANA_ACC, { cookie: s.cookie, ip: '10.0.7.7' });
+  // Same browser, same account: no new cookie, one more channel.
+  assert.equal(again.poll.cookies.some((c) => c.startsWith('ezs_lume=')), false);
+  assert.deepEqual(new Set(again.me.channels), new Set([CH_A, CH_B]));
+  assert.equal(again.me.sid, s.me.sid);
+  const res = act(s.cookie, EQUIP, { channel: CH_B });
+  const f = await b.next('action');
+  assert.equal(f.session.claimed_here, true);
+  b.send({ kind: 'action_result', id: f.id, ok: true, text_pt: '', text_en: '', rev: 1, quote: null });
+  assert.equal((await res).status, 200);
+  assert.equal((await api('GET', '/lume/v1/sessions', { cookie: s.cookie })).body.sessions.length, 1);
+
+  // A different account in the same browser replaces the old session.
+  a.send({ kind: 'hero', hero: BIA });
+  offset += 2000;
+  const bia = await unlock(a, { platform: 'kick', user_id: '123456' }, { cookie: s.cookie, ip: '10.0.7.8' });
+  assert.notEqual(bia.cookie, s.cookie);
+  assert.equal((await act(s.cookie, EQUIP)).body.code, 'session_revoked');
+});
+
+test('privacy: visitors see nothing of a private account; owners see everything', async () => {
+  await start();
+  const a = await app();
+  await heroIn(a);
+  a.send({ kind: 'hero', hero: BIA });
+  const s = await unlock(a);
+  const visitorPage = await page(ANA_ACC, { ip: '10.0.2.1' });
+  const set = await api('PUT', '/lume/v1/privacy', { cookie: s.cookie, body: { private: true } });
+  assert.deepEqual(set.body, { ok: true, private: true });
+  await until('viewer re-sent', () => visitorPage.has('viewer').length === 2);
+  assert.deepEqual(visitorPage.has('viewer')[1].channels, []);
+  assert.equal(visitorPage.has('viewer')[1].private, true);
+  assert.deepEqual((await api('GET', '/lume/v1/viewer/twitch/40213377')).body.channels, []);
+  const own = await api('GET', '/lume/v1/viewer/twitch/40213377', { cookie: s.cookie });
+  assert.equal(own.body.channels.length, 1);
+  // Pushes skip visitors of a private page.
+  a.send({ kind: 'hero', hero: { ...ANA, rev: ANA.rev + 5 } });
+  const ownerPage = await page(ANA_ACC, { cookie: s.cookie, ip: '10.0.2.2' });
+  a.send({ kind: 'hero', hero: { ...ANA, rev: ANA.rev + 6 } });
+  await until('owner pushed', () => ownerPage.has('hero').length === 1);
+  assert.equal(visitorPage.has('hero').length, 0);
+
+  // A hero is hidden when any of its accounts is private.
+  assert.equal((await api('GET', '/lume/v1/viewer/kick/123456')).body.channels.length, 1);
+  offset += 2000;
+  const yt = await unlock(a, { platform: 'youtube', user_id: 'UCabcdefghijklmnopqrstuv' }, { ip: '10.0.2.3' });
+  await api('PUT', '/lume/v1/privacy', { cookie: yt.cookie, body: { private: true } });
+  assert.deepEqual((await api('GET', '/lume/v1/viewer/kick/123456')).body.channels, []);
+  // The linked account owns that hero, so it still sees it on the kick page.
+  assert.equal((await api('GET', '/lume/v1/viewer/kick/123456', { cookie: yt.cookie })).body.channels.length, 1);
+  assert.equal((await api('PUT', '/lume/v1/privacy', { cookie: s.cookie, body: { private: 'yes' } })).status, 400);
+});
+
+test('bans, deletions and new seasons leave the pages', async () => {
+  await start();
+  const a = await app();
+  await heroIn(a);
+  a.send({ kind: 'hero', hero: BIA });
+  const s = await unlock(a);
+  const visitor = await page(ANA_ACC, { ip: '10.0.3.1' });
+  a.send({ kind: 'hero_gone', hero_id: ANA.hero_id, reason: 'banned' });
+  await until('gone pushed', () => visitor.has('hero_gone').length === 1);
+  assert.deepEqual(visitor.has('hero_gone')[0], { kind: 'hero_gone', channel: CH_A, hero_id: ANA.hero_id });
+  assert.deepEqual((await api('GET', '/lume/v1/viewer/twitch/40213377')).body.channels, []);
+  const own = (await api('GET', '/lume/v1/viewer/twitch/40213377', { cookie: s.cookie })).body.channels;
+  assert.equal(own.length, 1);
+  assert.equal(own[0].banned, true);
+  assert.equal(own[0].hero, null);
+  // Unban: a fresh hero clears the tombstone.
+  a.send({ kind: 'hero', hero: { ...ANA, rev: ANA.rev + 10 } });
+  await until('unbanned', () => lume.db.hero(CH_A, ANA.hero_id)?.banned === false);
+  assert.equal((await api('GET', '/lume/v1/viewer/twitch/40213377')).body.channels.length, 1);
+
+  a.send({ kind: 'hero_gone', hero_id: BIA.hero_id, reason: 'deleted' });
+  await until('deleted', () => lume.db.hero(CH_A, BIA.hero_id) === null);
+  assert.deepEqual(lume.db.accountsOf('kick', '123456'), []);
+
+  a.send({ kind: 'season', season: 2 });
+  await until('season', () => lume.db.hero(CH_A, ANA.hero_id) === null);
+  assert.equal(visitor.has('hero_gone').length, 2);
+});
+
+test('sessions from the page: list, remove one, logout, revoke all', async () => {
+  await start();
+  const a = await app();
+  await heroIn(a);
+  const one = await unlock(a, ANA_ACC, { ip: '10.0.4.1' });
+  offset += 60_000;
+  const two = await unlock(a, ANA_ACC, { ip: '10.0.4.2' });
+  offset += 60_000;
+  const three = await unlock(a, ANA_ACC, { ip: '10.0.4.3' });
+  assert.equal((await api('GET', '/lume/v1/sessions')).body.code, 'not_signed_in');
+  const remove = await api('DELETE', `/lume/v1/sessions/${one.me.sid}`, { cookie: three.cookie });
+  assert.equal(remove.status, 200);
+  assert.equal((await api('DELETE', `/lume/v1/sessions/${one.me.sid}`, { cookie: three.cookie })).status, 404);
+  const out = await api('POST', '/lume/v1/logout', { cookie: two.cookie });
+  assert.ok(out.cookies.some((c) => c.startsWith('ezs_lume=;') && c.includes('Max-Age=0')));
+  assert.equal((await api('GET', '/lume/v1/sessions', { cookie: two.cookie })).body.code, 'session_revoked');
+  const page3 = await page(ANA_ACC, { cookie: three.cookie, ip: '10.0.4.4' });
+  const all = await api('POST', '/lume/v1/sessions/revoke-all', { cookie: three.cookie });
+  assert.deepEqual(all.body, { ok: true, revoked: 1 });
+  await until('page told', () => page3.has('session').length === 1);
+  assert.deepEqual(lume.db.sessionsOf('twitch', '40213377'), []);
+});
+
+test('the cookie slides: sent again after a day of use', async () => {
+  await start();
+  const a = await app();
+  await heroIn(a);
+  const s = await unlock(a);
+  assert.equal((await api('GET', '/lume/v1/sessions', { cookie: s.cookie })).cookies.length, 0);
+  offset += 25 * 60 * 60 * 1000;
+  const later = await api('GET', '/lume/v1/sessions', { cookie: s.cookie });
+  assert.ok(later.cookies.some((c) => c.startsWith(`${s.cookie};`) && c.includes('Max-Age=7776000')));
+});
+
+test('retention: heroes, channels and sessions go after 90 days without use', async () => {
+  await start();
+  const a = await app();
+  await heroIn(a);
+  const s = await unlock(a);
+  a.socket.close();
+  await until('app gone', () => lume.hub.stats().apps === 0);
+  offset += 91 * 24 * 60 * 60 * 1000;
+  lume.hub.sweep();
+  assert.equal(lume.db.hero(CH_A, ANA.hero_id), null);
+  assert.equal(lume.db.channel(CH_A), null);
+  assert.deepEqual(lume.db.sessionsOf('twitch', '40213377'), []);
+  assert.equal((await api('GET', '/lume/v1/sessions', { cookie: s.cookie })).body.code, 'session_revoked');
+});
+
+test('CORS: allowlisted origins only; page sockets need one too', async () => {
+  await start();
+  const pre = await fetch(`${base}/lume/v1/action`, {
+    method: 'OPTIONS',
+    headers: { Origin: ORIGIN, 'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Headers': 'content-type,x-lume' },
+  });
+  assert.equal(pre.status, 204);
+  assert.equal(pre.headers.get('access-control-allow-origin'), ORIGIN);
+  assert.equal(pre.headers.get('access-control-allow-credentials'), 'true');
+  assert.match(pre.headers.get('access-control-allow-headers'), /X-Lume/);
+  assert.equal(pre.headers.get('access-control-max-age'), '600');
+  const bad = await fetch(`${base}/lume/v1/action`, { method: 'OPTIONS', headers: { Origin: 'https://evil.example' } });
+  assert.equal(bad.status, 403);
+  // Dev adds the local site.
+  const dev = await api('GET', '/lume/v1/viewer/twitch/1', { origin: 'http://localhost:4321' });
+  assert.equal(dev.headers.get('access-control-allow-origin'), 'http://localhost:4321');
+  const evil = await api('GET', '/lume/v1/viewer/twitch/1', { origin: 'https://evil.example' });
+  assert.equal(evil.headers.get('access-control-allow-origin'), null);
+  await assert.rejects(page(ANA_ACC, { origin: 'https://evil.example' }), (e) => e.status === 403);
+  // 10 page sockets per address.
+  for (let i = 0; i < 10; i += 1) await page(ANA_ACC, { ip: '10.0.5.5' });
+  await assert.rejects(page(ANA_ACC, { ip: '10.0.5.5' }), (e) => e.status === 429);
+  // 60 reads a minute per address.
+  let last;
+  for (let i = 0; i < 61; i += 1) last = await api('GET', '/lume/v1/viewer/twitch/1', { ip: '10.0.5.6' });
+  assert.equal(last.status, 429);
+  const health = await (await fetch(`${base}/health`)).json();
+  assert.equal(health.lume, true);
+});
+
+test('LUME_DEV_JWKS is refused outside local dev', () => {
+  assert.throws(
+    () => createLume({ publicUrl: 'https://multistream-relay-ttd.fly.dev', dev: true, devJwks: 'x.json', dbPath: ':memory:' }),
+    /LUME_DEV_JWKS/,
+  );
+  assert.throws(
+    () => createLume({ publicUrl: 'http://localhost:8787', dev: false, devJwks: 'x.json', dbPath: ':memory:' }),
+    /LUME_DEV_JWKS/,
+  );
+});

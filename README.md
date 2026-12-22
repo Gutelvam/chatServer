@@ -48,6 +48,11 @@ A criação da app no Kick e os limites de cada plataforma estão em `docs/platf
 | `TIKTOK_ENABLED` | Para o TikTok | `1` para ligar. Sem isto, a biblioteca não oficial nem é carregada |
 | `TIKTOK_MAX_ROOMS` | Não | Canais do TikTok ao mesmo tempo. Por omissão, 20 |
 | `TIKTOK_SIGN_API_KEY` | Não | Chave do serviço de assinaturas |
+| `EZS_ENV` | Não | Ambiente dos tokens de acesso do EZ Stream aceites no socket da app do "Meu Lume". Por omissão, `prod` |
+| `EZS_KEYS_URL` | Não | Onde buscar as chaves públicas de acesso (de hora a hora e quando aparece um `kid` novo, no máximo 1 vez por minuto). Por omissão, `https://api.ezstreams.pro/v1/keys`. Vazio = só as chaves fixas em `src/lume/ezs-keys.json` |
+| `LUME_ORIGINS` | Não | Origens das páginas do "Meu Lume", separadas por vírgula. Por omissão, `https://ezstreams.pro,https://preview.ezstreams.pages.dev` |
+| `LUME_DEV` | Não | `1` só em desenvolvimento: aceita `http://localhost:4321` e tira o `Secure` dos cookies quando `PUBLIC_URL` é localhost |
+| `LUME_DEV_JWKS` | Não | Desenvolvimento: ficheiro com chaves públicas de teste (o `npm run fake-app` escreve-o). Recusado sem `LUME_DEV=1` e `PUBLIC_URL` localhost |
 
 ## Endereços
 
@@ -67,10 +72,22 @@ A criação da app no Kick e os limites de cada plataforma estão em `docs/platf
 | `POST /tiktok/revoke` | Termina o login no TikTok (`{token, client_key?}`) |
 | WS `/kick/stream` | Mensagens e eventos da conta, com a sessão |
 | WS `/tiktok/stream?username=` | Mensagens e eventos de um canal do TikTok |
+| `/lume/v1/*` | "Meu Lume", a página do viewer do Cem Nomes. Contrato: `openspec/changes/add-viewer-panel/design.md` no repositório da aplicação. HTTP para as páginas (CORS + cookie `ezs_lume`), WS `/lume/v1/app` (app do streamer, token de acesso EZ Stream) e WS `/lume/v1/socket` (páginas). Dados em `${DATA_DIR}/lume.db` (node:sqlite), 90 dias |
 
 ## Bot do chat
 
 As mensagens que a aplicação envia no Kick (respostas a comandos, agradecimentos, a mensagem de divulgação) saem como a conta bot da app do Kick, usando a sessão de quem fez login e `type: "bot"` em `POST /public/v1/chat`. O Kick ignora o canal pedido nesse caso e publica sempre no canal dono da sessão, por isso a mensagem só pode ir para o canal de quem a envia. O login já pede `chat:write`, que cobre as duas formas: ninguém precisa de entrar outra vez.
+
+## "Meu Lume" em local
+
+```powershell
+$env:PORT=8787; $env:PUBLIC_URL='http://localhost:8787'; $env:DATA_DIR='.data'; $env:DATA_KEY=('ab'*32)
+$env:LUME_DEV='1'; $env:LUME_DEV_JWKS='.data/dev-jwks.json'; node src/index.js
+npm run fake-app -- --relay http://localhost:8787          # --live false para testar live_closed
+npm run fake-page -- --viewer twitch/40213377 --unlock     # depois: claim <código> twitch 40213377 no fake-app
+```
+
+Um desbloqueio vale só no canal onde o código foi escrito (`UNLOCK_SCOPE` em `src/lume/hub.js`).
 
 ## Testes
 

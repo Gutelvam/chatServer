@@ -1,0 +1,65 @@
+{
+  "hero_id": "6f0c2b1e-hero-ana",
+  "season": 1,
+  "rev": 1766400123456,
+  "name": "ana_rpg",
+  "accounts": [{ "platform": "twitch", "user_id": "40213377", "name": "ana_rpg" }],
+  "present": true,
+  "alive": true,
+  "meditating": false,
+  "class": "ninja",
+  "tier": 1,
+  "title": "Jōnin",
+  "level": 34,
+  "xp": 1520,
+  "xp_next": 2200,
+  "gold": 412,
+  "essence": 236,
+  "cores": [3, 0, 0],
+  "attributes": {
+    "for": { "points": 22, "next_cost": 23, "cap": 64 },
+    "vit": { "points": 10, "next_cost": 11, "cap": 64 },
+    "def": { "points": 8, "next_cost": 9, "cap": 64 },
+    "agi": { "points": 30, "next_cost": 31, "cap": 64 },
+    "sorte": { "points": 12, "next_cost": 13, "cap": 64 },
+    "sab": { "points": 2, "next_cost": 3, "cap": 64 }
+  },
+  "attr_order": ["agi", "for", "sorte", "vit", "def", "sab"],
+  "worn": [
+    {
+      "fp": "a1b2c3d4e5f60718",
+      "slot": "weapon",
+      "base": "pena_negra",
+      "name_pt": "Kunai Pena-Negra",
+      "name_en": "Black-Feather Kunai",
+      "set": "pena_negra",
+      "rarity": "epic",
+      "item_level": 21,
+      "base_bonus": { "atk": 12.0 },
+      "base_bonus_text_pt": "+12 ATQ",
+      "base_bonus_text_en": "+12 ATK",
+      "affixes": [{ "index": 1, "kind": "agi", "value": 4.0, "text_pt": "+4 AGI", "text_en": "+4 AGI" }],
+      "rerolled": false
+    }
+  ],
+  "bag": [
+    {
+      "number": 1,
+      "fp": "0011223344556677",
+      "slot": "helm",
+      "base": "kurogane",
+      "name_pt": "Kurogane",
+      "name_en": "Kurogane",
+      "set": "kurogane",
+      "rarity": "rare",
+      "item_level": 18,
+      "base_bonus": { "def": 6.0 },
+      "base_bonus_text_pt": "+6 DEF",
+      "base_bonus_text_en": "+6 DEF",
+      "affixes": [],
+      "rerolled": false
+    }
+  ],
+  "set_bonus": null,
+  "full_set": null
+}

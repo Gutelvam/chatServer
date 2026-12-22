@@ -1,6 +1,7 @@
 // Starts the relay from its environment. See README.md for what each value is.
 import { Google, GoogleClients } from './google.js';
 import { Kick } from './kick.js';
+import { createLume } from './lume/http.js';
 import { createRelay } from './server.js';
 import { Store } from './store.js';
 import { TikTokRooms } from './tiktok.js';
@@ -70,7 +71,20 @@ if (process.env.TIKTOK_ENABLED === '1') {
   });
 }
 
-const relay = createRelay({ publicUrl, store, kick, rooms, google, tiktokLogin });
+// "Meu Lume" viewer pages (design: projectX openspec/changes/add-viewer-panel/design.md).
+const lume = createLume({
+  publicUrl,
+  dataDir: process.env.DATA_DIR ?? '/data',
+  env: process.env.EZS_ENV || 'prod',
+  keysUrl: process.env.EZS_KEYS_URL ?? 'https://api.ezstreams.pro/v1/keys',
+  origins: process.env.LUME_ORIGINS
+    ? process.env.LUME_ORIGINS.split(',').map((o) => o.trim()).filter(Boolean)
+    : null,
+  dev: process.env.LUME_DEV === '1',
+  devJwks: process.env.LUME_DEV_JWKS || null,
+});
+
+const relay = createRelay({ publicUrl, store, kick, rooms, google, tiktokLogin, lume });
 relay.server.listen(port, () => {
   console.log(
     `relay listening on ${port}; kick: ${Boolean(kick)}; tiktok: ${Boolean(rooms)}; google: ${googleClients.size}; tiktok sign-in: ${tiktokLogins.size}`,

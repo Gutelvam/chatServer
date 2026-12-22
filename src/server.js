@@ -96,7 +96,7 @@ const bearer = (request) => {
 const addressOf = (request) =>
   request.headers['fly-client-ip'] ?? request.socket.remoteAddress ?? 'unknown';
 
-export function createRelay({ publicUrl, store, kick, rooms, google = null, tiktokLogin = null }) {
+export function createRelay({ publicUrl, store, kick, rooms, google = null, tiktokLogin = null, lume = null }) {
   const logins = new Map();
   const handoffs = new Map();
   const listeners = new Map();
@@ -509,7 +509,13 @@ export function createRelay({ publicUrl, store, kick, rooms, google = null, tikt
         kick: Boolean(kick),
         google: Boolean(google),
         tiktokLogin: Boolean(tiktokLogin),
+        lume: Boolean(lume),
       });
+    }
+    // "Meu Lume" viewer pages: their own routes, CORS and cookies (src/lume/http.js).
+    if (url.pathname.startsWith('/lume/v1/')) {
+      if (!lume) return reply(response, 503, { error: 'lume is not set up' });
+      return await lume.handle(request, response, url);
     }
     if (['POST /tiktok/token', 'POST /tiktok/refresh', 'POST /tiktok/revoke'].includes(route)) {
       if (!tiktokLogin) return reply(response, 503, { error: 'tiktok sign-in is not set up' });
@@ -606,6 +612,7 @@ export function createRelay({ publicUrl, store, kick, rooms, google = null, tikt
 
   server.on('upgrade', (request, raw, head) => {
     const url = new URL(request.url, publicUrl);
+    if (lume && lume.upgrade(request, raw, head, url)) return;
     if (url.pathname === '/kick/stream') {
       const token = bearer(request);
       const session = token && store.find(token);
@@ -660,6 +667,7 @@ export function createRelay({ publicUrl, store, kick, rooms, google = null, tikt
     close() {
       clearInterval(keepAlive);
       rooms?.closeAll();
+      lume?.close();
       for (const socket of sockets.clients) socket.terminate();
       return new Promise((resolve) => server.close(resolve));
     },

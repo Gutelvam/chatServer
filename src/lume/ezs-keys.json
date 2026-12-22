@@ -1,0 +1,16 @@
+{
+  "env": "prod",
+  "source": "BackEZStream/packages/shared/prod-keys.json (access keys only)",
+  "keys": [
+    {
+      "kid": "acc-prod-2026-11-a",
+      "x": "T-APf0FERZ9SuLC5dFADaP1ocFU8UnJtuaun2d0OeLo",
+      "status": "active"
+    },
+    {
+      "kid": "acc-prod-2026-11-b",
+      "x": "FaCp6ngEZ3x7ZbyN2ICVnX08V8L5gK7ZxsYrqs9Vg54",
+      "status": "next"
+    }
+  ]
+}
