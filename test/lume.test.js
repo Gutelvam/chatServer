@@ -758,3 +758,43 @@ test('LUME_DEV_JWKS is refused outside local dev', () => {
     /LUME_DEV_JWKS/,
   );
 });
+
+test('the same name on Twitch and Kick is two viewers: lookups key on platform + user id', async () => {
+  await start();
+  const a = await app();
+  // Same display name, and even the same user id text (the lowercase-name fallback), on two platforms.
+  const twitchAna = { ...ANA, hero_id: 'tw-ana', accounts: [{ platform: 'twitch', user_id: 'ana_rpg', name: 'ana_rpg' }] };
+  const kickAna = { ...ANA, hero_id: 'kk-ana', accounts: [{ platform: 'kick', user_id: 'ana_rpg', name: 'ana_rpg' }] };
+  await heroIn(a, twitchAna);
+  await heroIn(a, kickAna);
+  const tw = { platform: 'twitch', user_id: 'ana_rpg' };
+  const kk = { platform: 'kick', user_id: 'ana_rpg' };
+  // Pages are separate.
+  const twView = await api('GET', '/lume/v1/viewer/twitch/ana_rpg');
+  const kkView = await api('GET', '/lume/v1/viewer/kick/ana_rpg');
+  assert.deepEqual(twView.body.channels.map((c) => c.hero.hero_id), ['tw-ana']);
+  assert.deepEqual(kkView.body.channels.map((c) => c.hero.hero_id), ['kk-ana']);
+  assert.notEqual(twView.body.slug, kkView.body.slug);
+  // A claim typed on Kick never grants the Twitch hero.
+  const s = await unlock(a, kk);
+  assert.equal(s.me.platform, 'kick');
+  assert.equal((await act(s.cookie, EQUIP, { hero: 'tw-ana' })).body.code, 'not_owner');
+  assert.equal((await api('GET', '/lume/v1/viewer/twitch/ana_rpg', { cookie: s.cookie })).body.channels.length, 1);
+  assert.deepEqual(lume.db.sessionsOf('twitch', 'ana_rpg'), []);
+  // Privacy of the Kick account leaves the Twitch page public.
+  await api('PUT', '/lume/v1/privacy', { cookie: s.cookie, body: { private: true } });
+  assert.deepEqual((await api('GET', '/lume/v1/viewer/kick/ana_rpg')).body.channels, []);
+  assert.equal((await api('GET', '/lume/v1/viewer/twitch/ana_rpg')).body.channels.length, 1);
+  // Revoking the Twitch account leaves the Kick session alone.
+  offset += 2000;
+  const t = await unlock(a, tw, { ip: '10.0.8.8' });
+  const after = a.got.length;
+  a.send({ kind: 'revoke', req: 'rv', accounts: [tw] });
+  assert.equal((await a.next('revoke_result', after)).revoked, 1);
+  assert.equal((await api('GET', '/lume/v1/sessions', { cookie: t.cookie })).body.code, 'session_revoked');
+  assert.equal((await api('GET', '/lume/v1/sessions', { cookie: s.cookie })).body.sessions.length, 1);
+  // Sessions queried per platform account.
+  const q = a.got.length;
+  a.send({ kind: 'sessions_query', req: 'sq', accounts: [tw] });
+  assert.deepEqual((await a.next('sessions', q)).sessions, []);
+});
