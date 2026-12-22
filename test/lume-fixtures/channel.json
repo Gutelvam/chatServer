@@ -23,9 +23,10 @@
     "samurai": [
       {
         "slot": "helm",
-        "base": "kurogane",
-        "name_pt": "Kurogane",
-        "name_en": "Kurogane",
+        "base": "kabuto_chifre_partido",
+        "set": "juramento_de_kurogane",
+        "name_pt": "Kabuto Chifre Partido",
+        "name_en": "Split-Horn Kabuto",
         "rarities": [{ "rarity": "epic", "essence": 280, "cores": null }]
       }
     ],

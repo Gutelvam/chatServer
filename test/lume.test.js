@@ -798,3 +798,58 @@ test('the same name on Twitch and Kick is two viewers: lookups key on platform +
   a.send({ kind: 'sessions_query', req: 'sq', accounts: [tw] });
   assert.deepEqual((await a.next('sessions', q)).sessions, []);
 });
+
+test("the app's real shapes: piece ids + set, forge_ilvl, a compact hero up to ~32 KB, 8 accounts at most", async () => {
+  await start();
+  const visitor = await page();
+  const a = await app();
+  a.send(CHANNEL);
+  // A compact bag (texts gone, numbers and kinds kept), padded to just under 32 KB of hero JSON.
+  const bagItem = (n) => ({
+    number: n, fp: n.toString(16).padStart(16, '0'), slot: 'helm', base: 'kabuto_chifre_partido', set: 'juramento_de_kurogane',
+    rarity: 'divine', item_level: 80, base_bonus: { hp: 293, armour: 20 },
+    affixes: [1, 2, 3, 4].map((index) => ({ index, kind: 'chefe', value: 0.12 })), rerolled: false,
+  });
+  const big = { ...ANA, compact: 2, forge_ilvl: 80, bag: [] };
+  for (let n = 1; JSON.stringify(big).length < 31.5 * 1024; n += 1) big.bag.push(bagItem(n));
+  const frame = JSON.stringify({ kind: 'hero', hero: big });
+  assert.ok(frame.length > 31 * 1024 && frame.length <= LIMITS.maxFrameBytes, `frame ${frame.length}`);
+  a.socket.send(frame);
+  await until('compact hero pushed', () => visitor.has('hero').length === 1);
+  const stored = (await api('GET', '/lume/v1/viewer/twitch/40213377')).body.channels[0].hero;
+  assert.equal(stored.compact, 2);
+  assert.equal(stored.forge_ilvl, 80);
+  assert.equal(stored.bag[0].base, 'kabuto_chifre_partido');
+  assert.equal(stored.bag[0].set, 'juramento_de_kurogane');
+  assert.equal(stored.worn[0].affixes[0].text_pt, '+4 AGI');
+  // 9 accounts is not a hero the relay takes (the app sends 8 at most).
+  const nine = Array.from({ length: 9 }, (_, i) => ({ platform: 'kick', user_id: String(100 + i), name: 'x' }));
+  let after = a.got.length;
+  a.send({ kind: 'hero', hero: { ...ANA, rev: ANA.rev + 5, accounts: nine } });
+  assert.equal((await a.next('error', after)).about, 'hero');
+  after = a.got.length;
+  a.send({ kind: 'hero', hero: { ...ANA, rev: ANA.rev + 6, accounts: nine.slice(0, 8).concat([{ ...ANA_ACC, name: 'ana_rpg' }]).slice(1) } });
+  a.send({ kind: 'sessions_query', req: 'sync', accounts: [ANA_ACC] });
+  await a.next('sessions', after);
+  assert.equal(a.got.slice(after).some((f) => f.kind === 'error'), false);
+});
+
+test('an up that buys nothing comes back ok:false with its rule; a forge piece is asked by piece id', async () => {
+  await start();
+  const a = await app();
+  await heroIn(a);
+  const s = await unlock(a);
+  const pending = act(s.cookie, { type: 'up', buy: [{ attr: 'sab', qty: 1 }] });
+  const f = await a.next('action');
+  a.send({ kind: 'action_result', id: f.id, ok: false, code: 'rule', rule: 'at_cap', text_pt: 'SAB no máximo (64)', text_en: 'WIS at max (64)', rev: 1, quote: null });
+  const r = await pending;
+  assert.equal(r.status, 200);
+  assert.equal(r.body.rule, 'at_cap');
+  assert.equal(r.body.code, 'rule');
+  offset += 2000;
+  const quote = act(s.cookie, { type: 'forge_quote', ask: { mode: 'piece', slot: 'helm', base: 'kabuto_chifre_partido', rarity: 'epic' } });
+  const q = await a.next('action', a.got.indexOf(f) + 1);
+  assert.equal(q.action.ask.base, 'kabuto_chifre_partido');
+  a.send({ kind: 'action_result', id: q.id, ok: false, code: 'rule', rule: 'not_enough_essence', text_pt: 'x', text_en: 'y', rev: 1, quote: null });
+  assert.equal((await quote).body.rule, 'not_enough_essence');
+});

@@ -32,7 +32,8 @@ const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 
 export const LIMITS = {
-  maxFrameBytes: 32 * 1024,
+  /** A hero is kept under 30 KB by the app (compact 1/2) and may grow to ~32 KB: room for that plus the envelope. */
+  maxFrameBytes: 34 * 1024,
   appFramesPerSecond: 10,
   appFrameBurst: 50,
   /** Frames dropped within 10 s before the app is closed with 4429. */
