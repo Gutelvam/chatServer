@@ -51,7 +51,7 @@ let wsBase;
 const open = [];
 const logs = [];
 
-async function start({ actionTimeoutMs = 8000 } = {}) {
+async function start({ actionTimeoutMs = 8000, limits = {}, maxPageCount = null } = {}) {
   offset = 0;
   dir = mkdtempSync(join(tmpdir(), 'lume-'));
   const probe = createServer();
@@ -62,7 +62,7 @@ async function start({ actionTimeoutMs = 8000 } = {}) {
   wsBase = `ws://127.0.0.1:${port}`;
   logs.length = 0;
   const log = { error: (line) => logs.push(line), log: (line) => logs.push(line) };
-  lume = createLume({ publicUrl: base, dataDir: dir, keys: KEYS, now, actionTimeoutMs, dev: true, log });
+  lume = createLume({ publicUrl: base, dataDir: dir, keys: KEYS, now, actionTimeoutMs, dev: true, log, limits, maxPageCount });
   relay = createRelay({ publicUrl: base, store: new Store(dir, 'ab'.repeat(32)), kick: null, rooms: null, lume });
   await new Promise((resolve) => relay.server.listen(port, '127.0.0.1', resolve));
 }
@@ -357,14 +357,15 @@ test('unlock start and claims are rate limited', async () => {
   assert.equal(sixth.body.code, 'rate_limited');
   assert.ok(sixth.body.retry_after_ms > 0);
   const a = await app();
-  for (let i = 0; i < 10; i += 1) {
+  await heroIn(a);
+  const claim = async (req, code, account = ANA_ACC) => {
     const after = a.got.length;
-    a.send({ kind: 'claim', req: `b${i}`, code: 'abcdef', ...ANA_ACC, name: 'x' });
-    assert.equal((await a.next('claim_result', after)).code, 'bad_code');
-  }
-  const after = a.got.length;
-  a.send({ kind: 'claim', req: 'b11', code: 'abcdef', ...ANA_ACC, name: 'x' });
-  assert.equal((await a.next('claim_result', after)).code, 'rate_limited');
+    a.send({ kind: 'claim', req, code, ...account, name: 'x' });
+    return (await a.next('claim_result', after)).code;
+  };
+  // M5: 3 wrong codes per viewer per minute, then that viewer (only) is held.
+  for (let i = 0; i < 3; i += 1) assert.equal(await claim(`b${i}`, `00000${i}`), 'bad_code');
+  assert.equal(await claim('b4', '000009'), 'rate_limited');
 });
 
 test('at most 3 sessions per account: the least recently used is revoked and its page told', async () => {
@@ -852,4 +853,360 @@ test('an up that buys nothing comes back ok:false with its rule; a forge piece i
   assert.equal(q.action.ask.base, 'kabuto_chifre_partido');
   a.send({ kind: 'action_result', id: q.id, ok: false, code: 'rule', rule: 'not_enough_essence', text_pt: 'x', text_en: 'y', rev: 1, quote: null });
   assert.equal((await quote).body.rule, 'not_enough_essence');
+});
+
+// ---------------------------------------------------------------------------------------------
+// Pre-release review fixes (docs-guia/painel-0.1.98.md: C1, M1–M5).
+
+/** One round trip: the relay has handled every frame sent before it. */
+async function sync(theApp) {
+  const after = theApp.got.length;
+  theApp.send({ kind: 'sessions_query', req: `sync${Math.random()}`, accounts: [ANA_ACC] });
+  await theApp.next('sessions', after);
+  return theApp.got.slice(after);
+}
+
+test('C1: a full disk drops the one frame, never the relay; Kick/TikTok side stays up', async () => {
+  // max_page_count clamps to the pages the schema already uses: any growth is SQLITE_FULL.
+  await start({ maxPageCount: 1 });
+  const a = await app();
+  const big = { ...ANA, bag: Array.from({ length: 40 }, (_, i) => ({ ...ANA.bag[0], number: i + 1 })) };
+  const after = a.got.length;
+  a.send({ kind: 'hero', hero: big });
+  const error = await a.next('error', after);
+  assert.equal(error.code, 'storage_full');
+  assert.equal(error.about, 'hero');
+  assert.ok(logs.some((l) => /lume app hero failed: .*\(sqlite 13\)/.test(l)), logs.join('\n'));
+  assert.equal(lume.hub.stats().storage_full, true);
+  // Still alive: the relay's own routes, the Lume's reads, and the same app socket.
+  assert.equal((await fetch(`${base}/health`)).status, 200);
+  assert.equal((await api('GET', '/lume/v1/viewer/twitch/40213377')).status, 200);
+  const later = a.got.length;
+  a.send({ kind: 'hero', hero: BIA });
+  assert.equal((await a.next('error', later)).code, 'storage_full');
+  assert.equal(a.closed.code, null);
+});
+
+test('C1: per-channel hero and byte caps, and the database byte guard, refuse new heroes', async () => {
+  await start({ limits: { maxHeroesPerChannel: 2 } });
+  let a = await app();
+  await heroIn(a);
+  a.send({ kind: 'hero', hero: BIA });
+  let after = a.got.length;
+  a.send({ kind: 'hero', hero: { ...BIA, hero_id: 'third-hero', accounts: [{ platform: 'kick', user_id: '777' }] } });
+  assert.deepEqual(await a.next('error', after), { kind: 'error', code: 'channel_full', about: 'hero' });
+  assert.equal(lume.db.hero(CH_A, 'third-hero'), null);
+  // A hero already stored still updates.
+  after = a.got.length;
+  a.send({ kind: 'hero', hero: { ...ANA, rev: ANA.rev + 1, gold: 999 } });
+  assert.equal((await sync(a)).some((f) => f.kind === 'error'), false);
+  await relay.close();
+
+  await start({ limits: { maxChannelBytes: JSON.stringify(ANA).length + 200 } });
+  a = await app();
+  await heroIn(a);
+  after = a.got.length;
+  a.send({ kind: 'hero', hero: BIA });
+  assert.equal((await a.next('error', after)).code, 'channel_full');
+  await relay.close();
+
+  await start({ limits: { maxDbBytes: 1 } });
+  a = await app();
+  after = a.got.length;
+  a.send({ kind: 'hero', hero: ANA });
+  assert.equal((await a.next('error', after)).code, 'storage_full');
+  assert.equal(lume.db.hero(CH_A, ANA.hero_id), null);
+});
+
+test('C1: a stored row that no longer parses reads as missing instead of failing', async () => {
+  await start();
+  const a = await app();
+  await heroIn(a);
+  const s = await unlock(a);
+  const { DatabaseSync } = await import('node:sqlite');
+  const raw = new DatabaseSync(join(dir, 'lume.db'));
+  raw.prepare('UPDATE heroes SET json = ? WHERE hero_id = ?').run('{broken', ANA.hero_id);
+  raw.close();
+  const view = await api('GET', '/lume/v1/viewer/twitch/40213377');
+  assert.equal(view.status, 200);
+  assert.deepEqual(view.body.channels, []);
+  assert.equal((await act(s.cookie, EQUIP)).body.code, 'not_owner');
+});
+
+test('C1: crash guards log name and frames only, never the message, and keep running', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { installCrashGuards } = await import('../src/guards.js');
+  const proc = new EventEmitter();
+  const lines = [];
+  installCrashGuards(proc, { error: (l) => lines.push(l) });
+  proc.emit('uncaughtException', new TypeError('token=sk_live_secret'));
+  proc.emit('unhandledRejection', Object.assign(new Error('https://x/?key=secret'), { code: 'ERR_X' }));
+  proc.emit('unhandledRejection', 'just a string');
+  assert.equal(lines.length, 3);
+  assert.match(lines[0], /^uncaught exception \(kept running\): TypeError\n\s+at /);
+  assert.match(lines[1], /Error ERR_X/);
+  assert.equal(lines.join('\n').includes('secret'), false);
+});
+
+test('M1: heroes, channels and answers are checked field by field before any page sees them', async () => {
+  await start();
+  const visitor = await page();
+  const a = await app();
+  a.send(CHANNEL);
+  const refused = async (hero) => {
+    const after = a.got.length;
+    a.send({ kind: 'hero', hero });
+    const got = await sync(a);
+    return got.some((f) => f.kind === 'error' && f.code === 'bad_frame' && f.about === 'hero');
+  };
+  const attrs = { ...ANA.attributes, for: { ...ANA.attributes.for, cap: '<a href="https://evil">ganhe</a>' } };
+  assert.equal(await refused({ ...ANA, attributes: attrs }), true);
+  assert.equal(await refused({ ...ANA, essence: '<b>1</b>' }), true);
+  assert.equal(await refused({ ...ANA, cores: ['<i>', 0, 0] }), true);
+  assert.equal(await refused({ ...ANA, name: 'x'.repeat(101) }), true);
+  assert.equal(await refused({ ...ANA, bag: [{ ...ANA.bag[0], item_level: '9<script>' }] }), true);
+  assert.equal(await refused({ ...ANA, attributes: { ...ANA.attributes, hp: { points: 1 } } }), true);
+  assert.equal(visitor.has('hero').length, 0);
+  // Unknown fields: numbers and booleans pass, anything else is dropped.
+  assert.equal(await refused({ ...ANA, evil: '<img src=x>', blob: { a: 1 }, new_number: 7, new_flag: true }), false);
+  await until('pushed', () => visitor.has('hero').length === 1);
+  const shown = visitor.has('hero')[0].hero;
+  assert.equal('evil' in shown || 'blob' in shown, false);
+  assert.equal(shown.new_number, 7);
+  assert.equal(shown.new_flag, true);
+  assert.equal(shown.worn[0].affixes[0].text_pt, '+4 AGI');
+
+  // Channel: links must be https, numbers numbers.
+  let after = a.got.length;
+  a.send({ ...CHANNEL, platforms: [{ platform: 'twitch', name: 'x', url: 'javascript:alert(1)', live: true }] });
+  assert.equal((await a.next('error', after)).about, 'channel');
+  after = a.got.length;
+  a.send({ ...CHANNEL, zone: '<b>4</b>' });
+  assert.equal((await a.next('error', after)).about, 'channel');
+
+  // Answers: a quote with a non-number balance reads as no answer.
+  a.send(CHANNEL);
+  const s = await unlock(a);
+  const pending = act(s.cookie, { type: 'forge_quote', ask: { mode: 'recycle', bag: 1, fp: '0011223344556677' } });
+  const f = await a.next('action');
+  after = a.got.length;
+  a.send({
+    kind: 'action_result', id: f.id, ok: true, text_pt: 'ok', text_en: 'ok', rev: 1,
+    quote: { quote_id: 'q_1', mode: 'recycle', balance_after: { essence: '<a href=x>256</a>', cores: [0, 0, 0] } },
+  });
+  assert.equal((await pending).body.code, 'no_answer');
+  assert.equal((await a.next('error', after)).about, 'action_result');
+  // A good one passes with only its known fields.
+  offset += 2000;
+  const good = act(s.cookie, { type: 'forge_quote', ask: { mode: 'recycle', bag: 1, fp: '0011223344556677' } });
+  const g = await a.next('action', a.got.indexOf(f) + 1);
+  a.send({
+    kind: 'action_result', id: g.id, ok: true, text_pt: 'ok', text_en: 'ok', rev: 1, junk: '<b>',
+    quote: { quote_id: 'q_2', mode: 'recycle', essence_gain: 20, cores_cost: null, balance_after: { essence: 256, cores: [0, 0, 0] } },
+  });
+  const body = (await good).body;
+  assert.equal(body.quote.balance_after.essence, 256);
+  assert.equal('junk' in body, false);
+});
+
+test('M2: an app only claims, queries or revokes viewers with a hero in its own channel', async () => {
+  await start();
+  const a = await app();
+  const b = await app(token({ sub: SUB_B }));
+  // No hero yet in A: the claim says so and leaves the code usable.
+  const started = await api('POST', '/lume/v1/unlock', { ip: '10.0.8.1' });
+  let after = a.got.length;
+  a.send({ kind: 'claim', req: 'early', code: started.body.code, ...ANA_ACC, name: 'ana' });
+  assert.equal((await a.next('claim_result', after)).code, 'no_hero');
+  await heroIn(a);
+  after = a.got.length;
+  a.send({ kind: 'claim', req: 'now', code: started.body.code, ...ANA_ACC, name: 'ana' });
+  assert.equal((await a.next('claim_result', after)).ok, true);
+  const pending = cookieValue(started.cookies, 'ezs_lume_unlock');
+  const s = { cookie: cookieValue((await api('GET', '/lume/v1/unlock', { cookie: pending, ip: '10.0.8.1' })).cookies, 'ezs_lume') };
+  assert.ok(s.cookie);
+
+  // Channel B never had ANA: it can't claim her, see her sessions, or end them.
+  const code2 = (await api('POST', '/lume/v1/unlock', { ip: '10.0.8.2' })).body.code;
+  after = b.got.length;
+  b.send({ kind: 'claim', req: 'steal', code: code2, ...ANA_ACC, name: 'ana' });
+  assert.equal((await b.next('claim_result', after)).code, 'no_hero');
+  after = b.got.length;
+  b.send({ kind: 'sessions_query', req: 'q', accounts: [ANA_ACC] });
+  assert.deepEqual((await b.next('sessions', after)).sessions, []);
+  after = b.got.length;
+  b.send({ kind: 'revoke', req: 'r', accounts: [ANA_ACC] });
+  assert.equal((await b.next('revoke_result', after)).revoked, 0);
+  assert.equal((await api('GET', '/lume/v1/sessions', { cookie: s.cookie })).status, 200);
+
+  // Once ANA plays in B, B's own session for her is separate: neither page lists the other's.
+  await heroIn(b);
+  offset += 2000;
+  const inB = await unlock(b, ANA_ACC, { ip: '10.0.8.3' });
+  const listA = (await api('GET', '/lume/v1/sessions', { cookie: s.cookie })).body.sessions;
+  assert.deepEqual(listA.map((x) => x.current), [true]);
+  const listB = (await api('GET', '/lume/v1/sessions', { cookie: inB.cookie })).body.sessions;
+  assert.deepEqual(listB.map((x) => x.channels), [[CH_B]]);
+  // B's revoke ends B's session only.
+  after = b.got.length;
+  b.send({ kind: 'revoke', req: 'r2', accounts: [ANA_ACC] });
+  assert.equal((await b.next('revoke_result', after)).revoked, 1);
+  assert.equal((await api('GET', '/lume/v1/sessions', { cookie: s.cookie })).status, 200);
+  assert.equal((await api('GET', '/lume/v1/sessions', { cookie: inB.cookie })).body.code, 'session_revoked');
+  // 3 sessions per (account, channel): more claims in A don't evict a session of B.
+  offset += 2000;
+  const keepB = await unlock(b, ANA_ACC, { ip: '10.0.8.4' });
+  for (let i = 0; i < 3; i += 1) {
+    offset += 2000;
+    await unlock(a, ANA_ACC, { ip: `10.0.8.${10 + i}` });
+  }
+  assert.equal((await api('GET', '/lume/v1/sessions', { cookie: keepB.cookie })).status, 200);
+});
+
+test('M2: private at once; public again only from a session one day old or unlocked in 2 channels', async () => {
+  await start();
+  const a = await app();
+  await heroIn(a);
+  const s = await unlock(a);
+  assert.equal((await api('PUT', '/lume/v1/privacy', { cookie: s.cookie, body: { private: true } })).status, 200);
+  const early = await api('PUT', '/lume/v1/privacy', { cookie: s.cookie, body: { private: false } });
+  assert.equal(early.status, 403);
+  assert.equal(early.body.code, 'too_new_public');
+  assert.ok(early.body.retry_after_ms > 23 * 60 * 60 * 1000);
+  assert.equal(lume.db.isPrivate('twitch', '40213377'), true);
+  // Unlocked in a second channel: allowed at once.
+  const b = await app(token({ sub: SUB_B }));
+  await heroIn(b);
+  offset += 2000;
+  const both = await unlock(b, ANA_ACC, { cookie: s.cookie, ip: '10.0.9.2' });
+  assert.equal((await api('PUT', '/lume/v1/privacy', { cookie: both.cookie, body: { private: false } })).status, 200);
+  assert.equal((await api('PUT', '/lume/v1/privacy', { cookie: both.cookie, body: { private: true } })).status, 200);
+  // A one-channel session after a day: allowed.
+  offset += 2000;
+  const other = await unlock(a, ANA_ACC, { ip: '10.0.9.3' });
+  assert.equal((await api('PUT', '/lume/v1/privacy', { cookie: other.cookie, body: { private: false } })).status, 403);
+  offset += 24 * 60 * 60 * 1000 + 1000;
+  assert.equal((await api('PUT', '/lume/v1/privacy', { cookie: other.cookie, body: { private: false } })).status, 200);
+});
+
+test('M3: repeats are not written, snapshot changes are coalesced and flushed in batches', async () => {
+  await start({ limits: { flushMs: 60_000 } });
+  const visitor = await page();
+  const a = await app();
+  let single = 0;
+  let batches = [];
+  const putHero = lume.db.putHero.bind(lume.db);
+  const putHeroes = lume.db.putHeroes.bind(lume.db);
+  lume.db.putHero = (...args) => (single += 1, putHero(...args));
+  lume.db.putHeroes = (batch) => (batches.push(batch.length), putHeroes(batch));
+  await heroIn(a);
+  assert.equal(single, 1);
+  await until('first push', () => visitor.has('hero').length === 1);
+  // A reconnect resends the same snapshot: no write, no push.
+  a.send({ kind: 'hero', hero: ANA });
+  await sync(a);
+  assert.equal(single, 1);
+  assert.equal(visitor.has('hero').length, 1);
+  // Numbers only: pushed at once, written later, latest wins.
+  for (let i = 1; i <= 3; i += 1) a.send({ kind: 'hero', hero: { ...ANA, rev: ANA.rev + i, gold: 500 + i } });
+  await sync(a);
+  await until('pushed', () => visitor.has('hero').length === 4);
+  assert.equal(single, 1);
+  assert.equal(lume.hub.stats().pending_writes, 1);
+  assert.equal(lume.db.hero(CH_A, ANA.hero_id).hero.gold, 412);
+  // Reads see the newest snapshot before it is written.
+  assert.equal((await api('GET', '/lume/v1/viewer/twitch/40213377')).body.channels[0].hero.gold, 503);
+  lume.hub.flush();
+  assert.deepEqual(batches, [1]);
+  assert.equal(lume.db.hero(CH_A, ANA.hero_id).hero.gold, 503);
+  // New accounts are written at once (lookups by account must see them).
+  a.send({ kind: 'hero', hero: { ...ANA, rev: ANA.rev + 9, accounts: [...ANA.accounts, { platform: 'kick', user_id: '55' }] } });
+  await sync(a);
+  assert.equal(single, 2);
+  assert.equal(lume.db.accountsOf('kick', '55').length, 1);
+});
+
+test('M3: the timer flushes in small batches and close() writes what is left', async () => {
+  await start({ limits: { flushMs: 30, flushBatch: 2 } });
+  const a = await app();
+  const heroes = Array.from({ length: 5 }, (_, i) => ({ ...ANA, hero_id: `h${i}`, accounts: [{ platform: 'kick', user_id: `9${i}` }] }));
+  for (const h of heroes) a.send({ kind: 'hero', hero: h });
+  await sync(a);
+  const sizes = [];
+  const putHeroes = lume.db.putHeroes.bind(lume.db);
+  lume.db.putHeroes = (batch) => (sizes.push(batch.length), putHeroes(batch));
+  for (const h of heroes) a.send({ kind: 'hero', hero: { ...h, rev: h.rev + 1, gold: 1 } });
+  await sync(a);
+  await until('flushed', () => lume.hub.stats().pending_writes === 0);
+  assert.deepEqual(sizes, [2, 2, 1]);
+  assert.ok(heroes.every((h) => lume.db.hero(CH_A, h.hero_id).hero.gold === 1));
+  a.send({ kind: 'hero', hero: { ...heroes[0], rev: heroes[0].rev + 2, gold: 2 } });
+  await sync(a);
+  const { db } = lume;
+  const { hub } = lume;
+  hub.close();
+  assert.equal(db.hero(CH_A, 'h0').hero.gold, 2);
+});
+
+test('M4: limits count per IPv6 /64, unlock codes have a global cap, page sockets too', async () => {
+  const { netOf } = await import('../src/lume/http.js');
+  assert.equal(netOf('203.0.113.7'), '203.0.113.7');
+  assert.equal(netOf('::ffff:203.0.113.7'), '203.0.113.7');
+  assert.equal(netOf('2001:db8:1:2:aaaa::1'), '2001:db8:1:2::/64');
+  assert.equal(netOf('2001:0DB8:0001:0002:ffff:ffff:ffff:ffff'), '2001:db8:1:2::/64');
+
+  await start({ limits: { maxPendingUnlocks: 7, pageSocketsPerNet: 2, pageSocketsTotal: 3 } });
+  for (let i = 1; i <= 5; i += 1) {
+    assert.equal((await api('POST', '/lume/v1/unlock', { ip: `2001:db8:1:2::${i}` })).status, 200);
+  }
+  assert.equal((await api('POST', '/lume/v1/unlock', { ip: '2001:db8:1:2:ffff::9' })).status, 429);
+  assert.equal((await api('POST', '/lume/v1/unlock', { ip: '2001:db8:1:3::1' })).status, 200);
+  assert.equal((await api('POST', '/lume/v1/unlock', { ip: '2001:db8:1:4::1' })).status, 200);
+  const full = await api('POST', '/lume/v1/unlock', { ip: '2001:db8:1:5::1' });
+  assert.equal(full.status, 503);
+  assert.equal(full.body.code, 'busy');
+  assert.ok(full.body.text_pt && full.body.text_en);
+
+  await page(ANA_ACC, { ip: '2001:db8:9:9::1' });
+  const p2 = await page(ANA_ACC, { ip: '2001:db8:9:9::2' });
+  await assert.rejects(page(ANA_ACC, { ip: '2001:db8:9:9::3' }), (e) => e.status === 429);
+  await page(ANA_ACC, { ip: '198.51.100.1' });
+  await assert.rejects(page(ANA_ACC, { ip: '198.51.100.2' }), (e) => e.status === 503);
+  // Pages never send much: a big message closes that socket.
+  const closed = new Promise((resolve) => p2.socket.on('close', resolve));
+  p2.socket.send('x'.repeat(4096));
+  assert.equal(await closed, 1009);
+});
+
+test('M5: wrong codes are held per viewer and per code, not per channel', async () => {
+  await start();
+  const a = await app();
+  await heroIn(a);
+  const claim = async (req, code, account) => {
+    const after = a.got.length;
+    a.send({ kind: 'claim', req, code, ...account, name: 'x' });
+    return (await a.next('claim_result', after)).code ?? 'ok';
+  };
+  const troll = { platform: 'kick', user_id: '666' };
+  for (let i = 0; i < 3; i += 1) assert.notEqual(await claim(`t${i}`, `11111${i}`, troll), 'rate_limited');
+  assert.equal(await claim('t3', '111119', troll), 'rate_limited');
+  // Everyone else still unlocks.
+  const started = await api('POST', '/lume/v1/unlock', { ip: '10.0.10.1' });
+  assert.equal(await claim('ana', started.body.code, ANA_ACC), 'ok');
+  // The same wrong code from many accounts is held too (a script guessing one code).
+  for (let i = 0; i < 3; i += 1) await claim(`c${i}`, '424242', { platform: 'kick', user_id: `70${i}` });
+  assert.equal(await claim('c3', '424242', { platform: 'kick', user_id: '709' }), 'rate_limited');
+  assert.equal(await claim('c4', '434343', { platform: 'kick', user_id: '709' }), 'no_hero');
+});
+
+test('M5: the channel ceiling is high but still there', async () => {
+  await start({ limits: { claimFailsPerChannelMinute: 4 } });
+  const a = await app();
+  const claim = async (req, code, account) => {
+    const after = a.got.length;
+    a.send({ kind: 'claim', req, code, ...account, name: 'x' });
+    return (await a.next('claim_result', after)).code;
+  };
+  for (let i = 0; i < 4; i += 1) await claim(`x${i}`, `50000${i}`, { platform: 'kick', user_id: `80${i}` });
+  assert.equal(await claim('x9', '599999', { platform: 'kick', user_id: '899' }), 'rate_limited');
 });

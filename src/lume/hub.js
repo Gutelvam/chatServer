@@ -1,6 +1,8 @@
 // The "Meu Lume" hub: each streamer app's socket, each open viewer page, unlock codes, browser
 // sessions, and page actions waiting for the app's answer (design §4, §5, §7, §9).
 // Everything here lives in memory except what LumeDb keeps.
+import { createHash, randomInt } from 'node:crypto';
+
 import {
   hashToken,
   isChannelKey,
@@ -13,6 +15,7 @@ import {
   slugOf,
   viewerKey,
 } from './ids.js';
+import { cleanChannel, cleanHero, cleanResult } from './shape.js';
 
 // ---------------------------------------------------------------------------------------------
 // Where an unlock may act. The ONE place to change the unlock scope.
@@ -38,18 +41,38 @@ export const LIMITS = {
   appFrameBurst: 50,
   /** Frames dropped within 10 s before the app is closed with 4429. */
   appFloodDrops: 200,
-  claimFailsPerMinute: 10,
+  /** Wrong `!painel` codes per minute: per viewer account and per typed code (in a channel), then the channel. */
+  claimFailsPerAccountMinute: 3,
+  claimFailsPerCodeMinute: 3,
+  claimFailsPerChannelMinute: 60,
   claimsPerHour: 120,
   actionsPerSessionSecond: 1,
   actionsPerHeroMinute: 20,
   actionsPerChannelSecond: 10,
+  /** Browser sessions per (account, channel): a claim drops the least recently used beyond this. */
   sessionsPerAccount: 3,
+  /** A session turns a private Lume public only once unlocked in 2+ channels or this old (M2). */
+  publicAfterMs: DAY,
   forgeWaitMs: 10 * MINUTE,
   unlockTtlMs: 5 * MINUTE,
   appSilenceMs: 70 * SECOND,
   pingMs: 30 * SECOND,
-  pageSocketsPerIp: 10,
-  pageSocketsTotal: 3000,
+  /** Page sockets per IPv4 address or IPv6 /64, and in all. */
+  pageSocketsPerNet: 10,
+  pageSocketsTotal: 1500,
+  /** Unlock codes waiting at once; past this, POST /unlock answers 503 busy. */
+  maxPendingUnlocks: 20_000,
+  /** Random picks for a free code before giving up (busy). */
+  codeAttempts: 20,
+  /** Storage caps (C1): new heroes past these are refused with error channel_full / storage_full. */
+  maxHeroesPerChannel: 2000,
+  maxChannelBytes: 20 * 1024 * 1024,
+  maxDbBytes: 500 * 1024 * 1024,
+  /** After SQLITE_FULL, new heroes are refused for this long even if the file looks small. */
+  diskFullMs: 10 * MINUTE,
+  /** Write-behind of snapshots whose accounts did not change (M3). */
+  flushMs: 2 * SECOND,
+  flushBatch: 25,
   maxChannelsOnPage: 20,
   sessionIdleMs: 90 * DAY,
 };
@@ -76,7 +99,15 @@ export const ERRORS = {
     'Navegador novo: forjar e desfazer liberam em {min} min.',
     'New browser: forging and recycling unlock in {min} min.',
   ],
+  // Relay addition (M2): a new browser can make the Lume private at once, public only later.
+  too_new_public: [
+    403,
+    'Navegador novo: tornar o Lume público libera em {min} min, ou desbloqueie em outro canal.',
+    'New browser: making your Lume public unlocks in {min} min, or unlock on another channel.',
+  ],
   rate_limited: [429, 'Calma! Espere {s} s.', 'Easy! Wait {s} s.'],
+  // Relay addition (M4): too many unlock codes waiting at once.
+  busy: [503, 'O painel está muito ocupado. Tente de novo em instantes.', 'The panel is very busy. Try again in a moment.'],
   not_found: [404, 'Não encontrado.', 'Not found.'],
   channel_offline: [200, 'O jogo está fora do ar. Nada foi feito.', 'The game is offline. Nothing was done.'],
   old_app: [200, 'Este canal ainda não tem o painel.', "This channel doesn't have the panel yet."],
@@ -156,6 +187,10 @@ export class Windows {
 }
 
 const same = (a, b) => a.platform === b.platform && a.user_id === b.user_id;
+const sameSet = (a, b) => a.length === b.length && a.every((x) => b.some((y) => same(x, y)));
+const heroKey = (channel, heroId) => `${channel}\n${heroId}`;
+/** SQLITE_FULL (13), with or without an extended code. */
+const isFull = (error) => (Number(error?.errcode) & 0xff) === 13;
 const isInt = (v, min = 0) => Number.isSafeInteger(v) && v >= min;
 const isText = (v, max) => typeof v === 'string' && v.length <= max;
 
@@ -252,45 +287,75 @@ export class Hub {
   #now;
   #log;
   #actionTimeoutMs;
-  /** channel → {socket, sub, expMs, status, tokens, tokensAt, drops, dropsSince, lastSeen, watchKey} */
+  /** LIMITS with any test overrides. */
+  #lim;
+  /** channel → {socket, sub, expMs, status, statusJson, tokens, tokensAt, drops, dropsSince, lastSeen, watchKey, heroes, stats} */
   #apps = new Map();
   /** viewerKey → {platform, user_id, sockets: Set, heroes: [{channel, hero_id}]} */
   #pages = new Map();
-  #pagesPerIp = new Map();
+  #pagesPerNet = new Map();
   #pageCount = 0;
   /** action id → {channel, resolve, timer} */
   #waiting = new Map();
   /** pending id → {code, ua, created, expires, browserHash, done: null | {token, hash}} */
   #unlocks = new Map();
   #codes = new Map();
+  /** heroKey → snapshot waiting to be written (accounts unchanged): latest wins (M3). */
+  #pending = new Map();
+  #flushQueued = false;
+  #storageFull = false;
+  #diskFullUntil = 0;
   windows;
   #timers = [];
   /** After close() the database is gone: late socket events do nothing. */
   #closed = false;
 
-  constructor({ db, keys, env = 'prod', now = Date.now, actionTimeoutMs = 8000, log = console }) {
+  constructor({ db, keys, env = 'prod', now = Date.now, actionTimeoutMs = 8000, log = console, limits = {} }) {
     this.#db = db;
     this.#keys = keys;
     this.#env = env;
     this.#now = now;
     this.#log = log;
     this.#actionTimeoutMs = actionTimeoutMs;
+    this.#lim = { ...LIMITS, ...limits };
     this.windows = new Windows(now);
     const every = (ms, work) => {
       const timer = setInterval(work, ms);
       timer.unref();
       this.#timers.push(timer);
     };
-    every(LIMITS.pingMs, () => this.tick());
+    every(this.#lim.pingMs, () => this.tick());
     every(HOUR, () => this.sweep());
+    every(this.#lim.flushMs, () => this.#flushSome());
     this.sweep();
+    this.#checkStorage();
   }
 
   get db() {
     return this.#db;
   }
 
+  /** Runs `work`; an error is logged (name and sqlite code only) and `fallback` returned. */
+  guard(what, work, fallback = undefined) {
+    try {
+      return work();
+    } catch (error) {
+      this.#failed(what, error);
+      return fallback;
+    }
+  }
+
+  #failed(what, error) {
+    if (isFull(error)) {
+      this.#storageFull = true;
+      this.#diskFullUntil = this.#now() + this.#lim.diskFullMs;
+    }
+    const sqlite = error?.errcode != null ? ` (sqlite ${Number(error.errcode)})` : '';
+    this.#log.error(`lume ${what} failed: ${error?.name ?? 'error'}${sqlite}`);
+  }
+
   close() {
+    this.guard('final flush', () => this.flush());
     this.#closed = true;
     for (const timer of this.#timers) clearInterval(timer);
     for (const { timer, resolve } of this.#waiting.values()) {
@@ -304,15 +369,20 @@ export class Hub {
 
   /** Pings, dead apps, expired tokens, old unlock codes and counters (every 30 s). */
   tick() {
+    if (this.#closed) return;
+    this.guard('tick', () => this.#tick());
+  }
+
+  #tick() {
     const now = this.#now();
     for (const [channel, app] of this.#apps) {
       if (now > app.expMs + 60 * SECOND) {
         app.socket.close(4401, 'token expired');
         continue;
       }
-      if (now - app.lastSeen > LIMITS.appSilenceMs) {
+      if (now - app.lastSeen > this.#lim.appSilenceMs) {
         app.socket.terminate();
-        this.#appGone(channel, app);
+        this.guard('app gone', () => this.#appGone(channel, app));
         continue;
       }
       this.#sendApp(app, { kind: 'ping' });
@@ -337,15 +407,90 @@ export class Hub {
       }
     }
     this.windows.sweep();
+    this.#checkStorage();
+  }
+
+  /** Whether the database is past its byte cap (or the disk said full lately). */
+  #checkStorage() {
+    this.guard('storage check', () => {
+      const bytes = this.#db.storageBytes();
+      this.#storageFull = bytes > this.#lim.maxDbBytes || this.#now() < this.#diskFullUntil;
+    });
   }
 
   /** Retention (hourly and at boot): design §10.1. */
   sweep() {
-    const gone = this.#db.sweep(this.#now());
-    for (const { channel, hero_id: heroId, accounts } of gone.heroes) {
-      this.#tellGone(channel, heroId, accounts);
+    if (this.#closed) return;
+    this.guard('sweep', () => {
+      this.flush();
+      const gone = this.#db.sweep(this.#now());
+      for (const { channel, hero_id: heroId, accounts } of gone.heroes) {
+        this.#tellGone(channel, heroId, accounts);
+      }
+      for (const hash of gone.sessions) this.#tellRevoked(hash);
+      if (gone.heroes.length) {
+        for (const app of this.#apps.values()) this.#resetHeroCache(app);
+      }
+    });
+  }
+
+  // =========================================================================================
+  // Write-behind of hero snapshots (M3)
+  // =========================================================================================
+
+  /** Writes every waiting snapshot now (close, sweep, tests). */
+  flush() {
+    while (this.#pending.size) this.#writeBatch();
+  }
+
+  #flushSome() {
+    if (this.#closed || !this.#pending.size) return;
+    this.guard('flush', () => this.#writeBatch());
+    // More waiting: the next batch after other events had their turn.
+    if (this.#pending.size && !this.#flushQueued) {
+      this.#flushQueued = true;
+      setImmediate(() => {
+        this.#flushQueued = false;
+        this.#flushSome();
+      });
     }
-    for (const hash of gone.sessions) this.#tellRevoked(hash);
+  }
+
+  /** One small transaction. A batch that fails is dropped (logged): the next snapshot rewrites it. */
+  #writeBatch() {
+    const batch = [];
+    for (const [key, w] of this.#pending) {
+      this.#pending.delete(key);
+      batch.push(w);
+      if (batch.length >= this.#lim.flushBatch) break;
+    }
+    if (!batch.length) return;
+    try {
+      this.#db.putHeroes(batch);
+    } catch (error) {
+      // What the cache says was written was not: forget it so the next frame is compared to disk.
+      for (const w of batch) this.#apps.get(w.channel)?.heroes.delete(w.hero.hero_id);
+      throw error;
+    }
+  }
+
+  /** The stored row, or the newer snapshot still waiting to be written. */
+  #heroRow(channel, heroId) {
+    const w = this.#pending.get(heroKey(channel, heroId));
+    if (w) return { season: w.hero.season, rev: w.hero.rev, hero: w.hero, banned: false, updated_ms: w.now };
+    return this.#db.hero(channel, heroId);
+  }
+
+  #resetHeroCache(app) {
+    app.heroes = new Map();
+    app.stats = this.#db.channelStats(app.channel);
+  }
+
+  /** Drops what is waiting for these heroes of `channel` (null = all of it). */
+  #forgetPending(channel, heroIds = null) {
+    for (const [key, w] of this.#pending) {
+      if (w.channel === channel && (!heroIds || heroIds.includes(w.hero.hero_id))) this.#pending.delete(key);
+    }
   }
 
   // =========================================================================================
@@ -366,25 +511,31 @@ export class Hub {
       sub,
       expMs,
       status: older?.status ?? null,
-      tokens: LIMITS.appFrameBurst,
+      statusJson: older?.statusJson ?? null,
+      tokens: this.#lim.appFrameBurst,
       tokensAt: now,
       drops: 0,
       dropsSince: now,
       lastSeen: now,
       watchKey: null,
+      /** heroId → {rev, banned, hash, bytes, accounts}: what the relay holds, to skip repeats. */
+      heroes: new Map(),
+      /** Live heroes of this channel and their bytes (the per-channel caps). */
+      stats: { count: 0, bytes: 0 },
     };
+    socket.on('message', (data, isBinary) => this.guard('app frame', () => this.#fromApp(app, data, isBinary)));
+    socket.on('close', () => this.guard('app close', () => this.#appGone(channel, app)));
+    socket.on('error', () => socket.terminate());
     this.#apps.set(channel, app);
     if (older) older.socket.close(4409, 'replaced');
     if (!this.#db.channel(channel)) this.#db.saveChannel(channel, null, now);
     else this.#db.touchChannel(channel, now);
-    socket.on('message', (data, isBinary) => this.#fromApp(app, data, isBinary));
-    socket.on('close', () => this.#appGone(channel, app));
-    socket.on('error', () => socket.terminate());
+    app.stats = this.#db.channelStats(channel);
     this.#sendApp(app, {
       kind: 'hello',
       proto: 1,
       channel,
-      stored_heroes: this.#db.storedHeroes(channel),
+      stored_heroes: app.stats.count,
       server_ms: now,
     });
     this.#recomputeWatch([channel]);
@@ -394,7 +545,6 @@ export class Hub {
     if (this.#closed || this.#apps.get(channel) !== app) return;
     this.#apps.delete(channel);
     const now = this.#now();
-    this.#db.touchChannel(channel, now);
     for (const [id, waiting] of this.#waiting) {
       if (waiting.channel !== channel) continue;
       clearTimeout(waiting.timer);
@@ -408,6 +558,7 @@ export class Hub {
       status: publicStatus(app.status ?? this.#db.channel(channel)?.status),
       seen_ms: now,
     });
+    this.#db.touchChannel(channel, now);
   }
 
   #sendApp(app, frame) {
@@ -418,8 +569,8 @@ export class Hub {
   #allowFrame(app) {
     const now = this.#now();
     app.tokens = Math.min(
-      LIMITS.appFrameBurst,
-      app.tokens + ((now - app.tokensAt) / SECOND) * LIMITS.appFramesPerSecond,
+      this.#lim.appFrameBurst,
+      app.tokens + ((now - app.tokensAt) / SECOND) * this.#lim.appFramesPerSecond,
     );
     app.tokensAt = now;
     if (app.tokens >= 1) {
@@ -431,7 +582,7 @@ export class Hub {
       app.dropsSince = now;
     }
     app.drops += 1;
-    if (app.drops > LIMITS.appFloodDrops) app.socket.close(4429, 'flooding');
+    if (app.drops > this.#lim.appFloodDrops) app.socket.close(4429, 'flooding');
     return false;
   }
 
@@ -439,7 +590,7 @@ export class Hub {
     if (this.#closed) return;
     app.lastSeen = this.#now();
     if (this.#apps.get(app.channel) !== app) return;
-    if (data.length > LIMITS.maxFrameBytes) {
+    if (data.length > this.#lim.maxFrameBytes) {
       return this.#sendApp(app, { kind: 'error', code: 'too_big' });
     }
     let frame;
@@ -457,29 +608,36 @@ export class Hub {
     if (!exempt && !this.#allowFrame(app)) {
       return this.#sendApp(app, { kind: 'error', code: 'rate_limited', about: frame.kind.slice(0, 32) });
     }
-    const bad = () => this.#sendApp(app, { kind: 'error', code: 'bad_frame', about: frame.kind.slice(0, 32) });
-    switch (frame.kind) {
-      case 'auth':
-        return void this.#onAuth(app, frame);
-      case 'channel':
-        return this.#onChannel(app, frame) || bad();
-      case 'hero':
-        return this.#onHero(app, frame.hero) || bad();
-      case 'hero_gone':
-        return this.#onHeroGone(app, frame) || bad();
-      case 'season':
-        return this.#onSeason(app, frame) || bad();
-      case 'claim':
-        return this.#onClaim(app, frame) || bad();
-      case 'revoke':
-        return this.#onRevoke(app, frame) || bad();
-      case 'sessions_query':
-        return this.#onSessionsQuery(app, frame) || bad();
-      case 'action_result':
-        return this.#onActionResult(app, frame) || bad();
-      default:
-        // Unknown kinds are ignored (design §4).
-        return undefined;
+    const about = frame.kind.slice(0, 32);
+    const bad = () => this.#sendApp(app, { kind: 'error', code: 'bad_frame', about });
+    try {
+      switch (frame.kind) {
+        case 'auth':
+          return void this.#onAuth(app, frame).catch((error) => this.#failed('auth', error));
+        case 'channel':
+          return this.#onChannel(app, frame) || bad();
+        case 'hero':
+          return this.#onHero(app, frame.hero) || bad();
+        case 'hero_gone':
+          return this.#onHeroGone(app, frame) || bad();
+        case 'season':
+          return this.#onSeason(app, frame) || bad();
+        case 'claim':
+          return this.#onClaim(app, frame) || bad();
+        case 'revoke':
+          return this.#onRevoke(app, frame) || bad();
+        case 'sessions_query':
+          return this.#onSessionsQuery(app, frame) || bad();
+        case 'action_result':
+          return this.#onActionResult(app, frame) || bad();
+        default:
+          // Unknown kinds are ignored (design §4).
+          return undefined;
+      }
+    } catch (error) {
+      // C1: one frame that fails (disk full, I/O, a bad row) is dropped; the relay goes on.
+      this.#failed(`app ${about}`, error);
+      return this.#sendApp(app, { kind: 'error', code: isFull(error) ? 'storage_full' : 'server_error', about });
     }
   }
 
@@ -496,11 +654,16 @@ export class Hub {
   }
 
   #onChannel(app, frame) {
-    if (!isInt(frame.proto, 0)) return false;
-    const { kind: _, ...status } = frame;
+    const status = cleanChannel(frame);
+    if (!status) return false;
     app.status = status;
     const now = this.#now();
-    this.#db.saveChannel(app.channel, status, now);
+    const json = JSON.stringify(status);
+    // The same status again (a reconnect, a repeat) is not written again.
+    if (json !== app.statusJson) {
+      this.#db.saveChannel(app.channel, status, now);
+      app.statusJson = json;
+    }
     this.#toChannelPages(app.channel, {
       kind: 'channel',
       channel: app.channel,
@@ -511,19 +674,60 @@ export class Hub {
     return true;
   }
 
-  #onHero(app, hero) {
-    if (!hero || typeof hero !== 'object' || !isHeroId(hero.hero_id)) return false;
-    if (!isInt(hero.season) || !isInt(hero.rev)) return false;
-    const accounts = accountsList(hero.accounts);
-    if (!accounts) return false;
+  /** What the relay holds of a hero of this app's channel (cache, else a light read). */
+  #metaOf(app, heroId) {
+    let meta = app.heroes.get(heroId);
+    if (meta) return meta;
+    const row = this.#db.heroMeta(app.channel, heroId);
+    if (!row) return null;
+    meta = { ...row, accounts: this.#db.heroAccounts(app.channel, heroId) };
+    app.heroes.set(heroId, meta);
+    return meta;
+  }
+
+  #onHero(app, raw) {
+    const hero = cleanHero(raw);
+    if (!hero) return false;
     const channel = app.channel;
-    const stored = this.#db.hero(channel, hero.hero_id);
+    const heroId = hero.hero_id;
+    const json = JSON.stringify(hero);
+    const bytes = Buffer.byteLength(json);
+    const hash = createHash('sha256').update(json).digest('base64url');
+    const meta = this.#metaOf(app, heroId);
+    const live = meta && !meta.banned;
     // Strictly increasing per hero: an older snapshot arriving late is ignored.
-    if (stored && !stored.banned && hero.rev < stored.rev) return true;
+    if (live && hero.rev < meta.rev) return true;
+    // The very same snapshot (a reconnect resends every present hero): nothing to write or push.
+    if (live && meta.hash === hash) return true;
+    const adds = !live;
+    const oldBytes = live ? meta.bytes : 0;
+    const refuse = (code) => {
+      this.#sendApp(app, { kind: 'error', code, about: 'hero' });
+      return true;
+    };
+    if (adds && app.stats.count >= this.#lim.maxHeroesPerChannel) return refuse('channel_full');
+    if (bytes > oldBytes && app.stats.bytes - oldBytes + bytes > this.#lim.maxChannelBytes) return refuse('channel_full');
+    if (this.#storageFull && (adds || bytes > oldBytes)) return refuse('storage_full');
+
+    const accounts = hero.accounts.map(({ platform, user_id: userId }) => ({ platform, user_id: userId }));
     const now = this.#now();
-    const { before, evicted } = this.#db.putHero(channel, hero, now);
+    const w = { channel, hero, json, hash, bytes, now };
+    let before;
+    if (adds || !sameSet(meta.accounts, accounts)) {
+      // New hero or new accounts: written now, so lookups by account see it at once.
+      this.#pending.delete(heroKey(channel, heroId));
+      before = this.#db.putHero(channel, w, now);
+    } else {
+      // Only the snapshot changed: written with the next batch, latest wins.
+      before = meta.accounts;
+      this.#pending.set(heroKey(channel, heroId), w);
+    }
+    app.heroes.set(heroId, { rev: hero.rev, banned: false, hash, bytes, accounts });
+    app.stats.count += adds ? 1 : 0;
+    app.stats.bytes += bytes - oldBytes;
+
     const lost = before.filter((a) => !accounts.some((b) => same(a, b)));
-    for (const account of lost) this.#toViewer(account, { kind: 'hero_gone', channel, hero_id: hero.hero_id });
+    for (const account of lost) this.#toViewer(account, { kind: 'hero_gone', channel, hero_id: heroId });
     const frame = { kind: 'hero', channel, hero, updated_ms: now };
     for (const account of accounts) {
       const entry = this.#pages.get(viewerKey(account.platform, account.user_id));
@@ -532,15 +736,16 @@ export class Hub {
         if (this.#canSee(socket, accounts)) this.#sendPage(socket, frame);
       }
     }
-    for (const gone of evicted) this.#tellGone(channel, gone.hero_id, gone.accounts);
     const changed = lost.length > 0 || accounts.some((a) => !before.some((b) => same(a, b)));
-    if (changed || evicted.length) this.#refreshViewers([...before, ...accounts], [channel]);
+    if (changed) this.#refreshViewers([...before, ...accounts], [channel]);
     return true;
   }
 
   #onHeroGone(app, frame) {
     if (!isHeroId(frame.hero_id) || !['banned', 'deleted'].includes(frame.reason)) return false;
     const channel = app.channel;
+    this.#forgetPending(channel, [frame.hero_id]);
+    app.heroes.delete(frame.hero_id);
     if (frame.reason === 'banned') {
       const accounts = this.#db.tombstone(channel, frame.hero_id, this.#now());
       this.#tellGone(channel, frame.hero_id, accounts, { refreshOwners: true });
@@ -548,15 +753,29 @@ export class Hub {
       const accounts = this.#db.deleteHero(channel, frame.hero_id);
       this.#tellGone(channel, frame.hero_id, accounts);
     }
+    app.stats = this.#db.channelStats(channel);
     return true;
   }
 
   #onSeason(app, frame) {
     if (!isInt(frame.season)) return false;
+    // What waits to be written goes to disk first, so the season cut sees every hero.
+    this.flush();
     for (const { hero_id: heroId, accounts } of this.#db.deleteSeasonsBefore(app.channel, frame.season)) {
       this.#tellGone(app.channel, heroId, accounts);
     }
+    this.#resetHeroCache(app);
     return true;
+  }
+
+  /** M2: an app may act only for viewers who have a hero in its own channel. */
+  #inChannel(app, account) {
+    return this.#db.hasAccountIn(account.platform, account.user_id, app.channel);
+  }
+
+  /** M2: the sessions of `account` this channel may see or end (unlocked in this channel). */
+  #channelSessions(app, account) {
+    return this.#db.sessionsOf(account.platform, account.user_id).filter((s) => s.channels.includes(app.channel));
   }
 
   #onClaim(app, frame) {
@@ -564,24 +783,40 @@ export class Hub {
     if (!isText(req, 64) || typeof code !== 'string' || !isPlatform(platform) || !isUserId(userId)) return false;
     const answer = (ok, failure) =>
       this.#sendApp(app, { kind: 'claim_result', req, ok, ...(failure ? { code: failure } : {}) });
-    const failKey = `claimfail:${app.channel}`;
+    const typed = code.slice(0, 16);
+    // M5: wrong codes count per viewer and per typed code; the channel only has a high ceiling,
+    // so one troll can't lock everyone else out.
+    const failKeys = [
+      [`claimfail:a:${app.channel}:${viewerKey(platform, userId)}`, this.#lim.claimFailsPerAccountMinute],
+      [`claimfail:k:${app.channel}:${typed}`, this.#lim.claimFailsPerCodeMinute],
+      [`claimfail:c:${app.channel}`, this.#lim.claimFailsPerChannelMinute],
+    ];
+    const failed = () => {
+      for (const [k] of failKeys) this.windows.add(k, MINUTE);
+    };
     if (
-      this.windows.check(failKey, LIMITS.claimFailsPerMinute, MINUTE) > 0 ||
-      this.windows.hit(`claims:${app.channel}`, LIMITS.claimsPerHour, HOUR) > 0
+      failKeys.some(([k, n]) => this.windows.check(k, n, MINUTE) > 0) ||
+      this.windows.hit(`claims:${app.channel}`, this.#lim.claimsPerHour, HOUR) > 0
     ) {
       answer(false, 'rate_limited');
+      return true;
+    }
+    const account = { platform, user_id: userId };
+    // M2: checked before the code, so this answer says nothing about which codes exist.
+    if (!this.#inChannel(app, account)) {
+      failed();
+      answer(false, 'no_hero');
       return true;
     }
     const now = this.#now();
     const id = /^\d{6}$/.test(code) ? this.#codes.get(code) : undefined;
     const pending = id && this.#unlocks.get(id);
     if (!pending || pending.done || now > pending.expires) {
-      this.windows.add(failKey, MINUTE);
+      failed();
       answer(false, 'bad_code');
       return true;
     }
     this.#codes.delete(code);
-    const account = { platform, user_id: userId };
     const cleanName = typeof name === 'string' ? name.slice(0, 60) : '';
     const browser = pending.browserHash ? this.#db.session(pending.browserHash) : null;
     if (browser && same(browser, account)) {
@@ -606,9 +841,9 @@ export class Hub {
         used_ms: now,
       });
       pending.done = { token, hash };
-      // At most 3 per account: sessionsOf is newest use first, so the least recently used go.
-      const others = this.#db.sessionsOf(platform, userId).filter((s) => s.hash !== hash);
-      this.#revoke(others.slice(LIMITS.sessionsPerAccount - 1).map((s) => s.hash));
+      // At most 3 per (account, channel): sessionsOf is newest use first, so the least recently used go.
+      const others = this.#channelSessions(app, account).filter((s) => s.hash !== hash);
+      this.#revoke(others.slice(this.#lim.sessionsPerAccount - 1).map((s) => s.hash));
     }
     answer(true);
     return true;
@@ -617,24 +852,28 @@ export class Hub {
   #onRevoke(app, frame) {
     const accounts = accountsList(frame.accounts);
     if (!isText(frame.req, 64) || !accounts) return false;
-    const hashes = accounts.flatMap((a) => this.#db.sessionsOf(a.platform, a.user_id).map((s) => s.hash));
+    const hashes = accounts
+      .filter((a) => this.#inChannel(app, a))
+      .flatMap((a) => this.#channelSessions(app, a).map((s) => s.hash));
     this.#revoke(hashes);
-    this.#sendApp(app, { kind: 'revoke_result', req: frame.req, revoked: hashes.length });
+    this.#sendApp(app, { kind: 'revoke_result', req: frame.req, revoked: new Set(hashes).size });
     return true;
   }
 
   #onSessionsQuery(app, frame) {
     const accounts = accountsList(frame.accounts);
     if (!isText(frame.req, 64) || !accounts) return false;
-    const sessions = accounts.flatMap((a) =>
-      this.#db.sessionsOf(a.platform, a.user_id).map((s) => ({
-        sid: s.sid,
-        ua: s.ua,
-        here: s.channels.includes(app.channel),
-        created_ms: s.created_ms,
-        used_ms: s.used_ms,
-      })),
-    );
+    const sessions = accounts
+      .filter((a) => this.#inChannel(app, a))
+      .flatMap((a) =>
+        this.#channelSessions(app, a).map((s) => ({
+          sid: s.sid,
+          ua: s.ua,
+          here: true,
+          created_ms: s.created_ms,
+          used_ms: s.used_ms,
+        })),
+      );
     this.#sendApp(app, { kind: 'sessions', req: frame.req, sessions });
     return true;
   }
@@ -646,8 +885,10 @@ export class Hub {
     if (!waiting || waiting.channel !== app.channel) return true;
     clearTimeout(waiting.timer);
     this.#waiting.delete(frame.id);
-    waiting.resolve(frame);
-    return true;
+    // M1: only checked fields reach the page; a malformed answer reads as "no answer".
+    const result = cleanResult(frame);
+    waiting.resolve(result);
+    return Boolean(result);
   }
 
   #recomputeWatch(channels) {
@@ -675,7 +916,7 @@ export class Hub {
     if (!token) return { state: 'none' };
     const session = this.#db.session(hashToken(token));
     if (!session) return { state: 'revoked' };
-    if (this.#now() - session.used_ms > LIMITS.sessionIdleMs) {
+    if (this.#now() - session.used_ms > this.#lim.sessionIdleMs) {
       this.#revoke([session.hash]);
       return { state: 'revoked' };
     }
@@ -698,10 +939,29 @@ export class Hub {
       name: session.name,
       sid: session.sid,
       created_ms: session.created_ms,
-      forge_from_ms: session.created_ms + LIMITS.forgeWaitMs,
+      forge_from_ms: session.created_ms + this.#lim.forgeWaitMs,
       // Relay addition: channel keys this browser may act in (null = every channel).
       channels: UNLOCK_SCOPE === 'all' ? null : [...session.channels],
     };
+  }
+
+  /**
+   * M2: the sessions of this account the page's session may list or end: those sharing a channel
+   * with it (always itself). A session made through one channel never sees the others.
+   */
+  sessionsSharing(session) {
+    return this.#db
+      .sessionsOf(session.platform, session.user_id)
+      .filter((s) => s.hash === session.hash || s.channels.some((c) => session.channels.includes(c)));
+  }
+
+  /**
+   * M2: going private is always allowed; going public again needs a session unlocked in 2+
+   * channels or one day old. 0 when allowed, else the wait in ms.
+   */
+  publicWait(session) {
+    if (session.channels.length >= 2) return 0;
+    return Math.max(0, session.created_ms + this.#lim.publicAfterMs - this.#now());
   }
 
   /** Deletes sessions and tells their open pages (design §9 step 6). */
@@ -749,6 +1009,7 @@ export class Hub {
   // Unlock (design §9)
   // =========================================================================================
 
+  /** A new code, or null when too many are waiting or no free code was found (busy). */
   startUnlock({ ua, browserHash, replaces }) {
     const now = this.#now();
     if (replaces) {
@@ -758,21 +1019,25 @@ export class Hub {
         if (this.#codes.get(old.code) === replaces) this.#codes.delete(old.code);
       }
     }
-    let code;
-    do {
-      code = String(Math.floor(Math.random() * 1e6)).padStart(6, '0');
-    } while (this.#codes.has(code));
+    // M4: a hard cap on waiting codes, and a bounded search with crypto randomness.
+    if (this.#unlocks.size >= this.#lim.maxPendingUnlocks) return null;
+    let code = null;
+    for (let i = 0; i < this.#lim.codeAttempts && code === null; i += 1) {
+      const pick = String(randomInt(0, 1_000_000)).padStart(6, '0');
+      if (!this.#codes.has(pick)) code = pick;
+    }
+    if (code === null) return null;
     const id = newPendingId();
     this.#unlocks.set(id, {
       code,
       ua,
       created: now,
-      expires: now + LIMITS.unlockTtlMs,
+      expires: now + this.#lim.unlockTtlMs,
       browserHash: browserHash ?? null,
       done: null,
     });
     this.#codes.set(code, id);
-    return { id, code, expires_in_ms: LIMITS.unlockTtlMs };
+    return { id, code, expires_in_ms: this.#lim.unlockTtlMs };
   }
 
   /** {state: 'waiting' | 'expired'} or {state: 'done', token (null = keep the cookie), me}. */
@@ -807,7 +1072,7 @@ export class Hub {
     const now = this.#now();
     const rows = this.#db
       .accountsOf(platform, userId)
-      .map((r) => ({ ...r, stored: this.#db.hero(r.channel, r.hero_id), accounts: this.#db.heroAccounts(r.channel, r.hero_id) }))
+      .map((r) => ({ ...r, stored: this.#heroRow(r.channel, r.hero_id), accounts: this.#db.heroAccounts(r.channel, r.hero_id) }))
       .filter((r) => r.stored);
     const ownsHero = (accounts) => isMe || Boolean(me && accounts.some((a) => same(a, me)));
     const owner = isMe || rows.some((r) => ownsHero(r.accounts));
@@ -851,19 +1116,19 @@ export class Hub {
         slug: slugOf(platform, userId),
         private: isPrivate,
         me,
-        channels: channels.slice(0, LIMITS.maxChannelsOnPage),
+        channels: channels.slice(0, this.#lim.maxChannelsOnPage),
       },
     };
   }
 
-  /** Whether one more page socket may open from `ip`: 0 or a refusal status. */
-  pageSocketRoom(ip) {
-    if (this.#pageCount >= LIMITS.pageSocketsTotal) return 503;
-    if ((this.#pagesPerIp.get(ip) ?? 0) >= LIMITS.pageSocketsPerIp) return 429;
+  /** Whether one more page socket may open from `net` (an IPv4 address or IPv6 /64): 0 or a refusal status. */
+  pageSocketRoom(net) {
+    if (this.#pageCount >= this.#lim.pageSocketsTotal) return 503;
+    if ((this.#pagesPerNet.get(net) ?? 0) >= this.#lim.pageSocketsPerNet) return 429;
     return 0;
   }
 
-  attachPage(socket, { platform, userId, session, ip }) {
+  attachPage(socket, { platform, userId, session, net }) {
     const key = viewerKey(platform, userId);
     let entry = this.#pages.get(key);
     const isNew = !entry;
@@ -873,25 +1138,29 @@ export class Hub {
     }
     entry.sockets.add(socket);
     this.#pageCount += 1;
-    this.#pagesPerIp.set(ip, (this.#pagesPerIp.get(ip) ?? 0) + 1);
-    const me = this.meOf(session);
-    const view = this.viewerPayload(platform, userId, me);
-    socket.lume = { platform, user_id: userId, hash: session?.hash ?? null, me, owner: view.owner, alive: true };
+    this.#pagesPerNet.set(net, (this.#pagesPerNet.get(net) ?? 0) + 1);
+    socket.lume = { platform, user_id: userId, hash: session?.hash ?? null, me: null, owner: false, alive: true };
     socket.on('pong', () => {
       socket.lume.alive = true;
     });
-    socket.on('close', () => {
-      entry.sockets.delete(socket);
-      this.#pageCount -= 1;
-      const left = (this.#pagesPerIp.get(ip) ?? 1) - 1;
-      if (left <= 0) this.#pagesPerIp.delete(ip);
-      else this.#pagesPerIp.set(ip, left);
-      if (!this.#closed && entry.sockets.size === 0 && this.#pages.get(key) === entry) {
-        this.#pages.delete(key);
-        this.#recomputeWatch(entry.heroes.map((h) => h.channel));
-      }
-    });
+    socket.on('close', () =>
+      this.guard('page close', () => {
+        entry.sockets.delete(socket);
+        this.#pageCount -= 1;
+        const left = (this.#pagesPerNet.get(net) ?? 1) - 1;
+        if (left <= 0) this.#pagesPerNet.delete(net);
+        else this.#pagesPerNet.set(net, left);
+        if (!this.#closed && entry.sockets.size === 0 && this.#pages.get(key) === entry) {
+          this.#pages.delete(key);
+          this.#recomputeWatch(entry.heroes.map((h) => h.channel));
+        }
+      }),
+    );
     socket.on('error', () => socket.terminate());
+    const me = this.meOf(session);
+    const view = this.viewerPayload(platform, userId, me);
+    socket.lume.me = me;
+    socket.lume.owner = view.owner;
     this.#sendPage(socket, { kind: 'hello', proto: 1, me });
     this.#sendPage(socket, { kind: 'viewer', ...view.payload });
     if (isNew) this.#recomputeWatch(entry.heroes.map((h) => h.channel));
@@ -979,7 +1248,7 @@ export class Hub {
     const app = this.#apps.get(channel);
     const prefix = typeof app?.status?.prefix === 'string' ? app.status.prefix : '!';
     // 3. hero and ownership
-    const stored = this.#db.hero(channel, heroId);
+    const stored = this.#heroRow(channel, heroId);
     const linked = stored ? this.#db.heroAccounts(channel, heroId) : [];
     const mine = linked.some((a) => same(a, session));
     if (!stored || !mine) return refuse('not_owner', { prefix });
@@ -997,14 +1266,14 @@ export class Hub {
     // 5. new browser
     const now = this.#now();
     const age = now - session.created_ms;
-    if (action.type === 'forge_confirm' && age < LIMITS.forgeWaitMs) {
-      return refuse('too_new', { prefix, retryAfterMs: LIMITS.forgeWaitMs - age });
+    if (action.type === 'forge_confirm' && age < this.#lim.forgeWaitMs) {
+      return refuse('too_new', { prefix, retryAfterMs: this.#lim.forgeWaitMs - age });
     }
     // 6. limits: every window is checked before any is counted
     const keys = [
-      [`act:s:${session.hash}`, LIMITS.actionsPerSessionSecond, SECOND],
-      [`act:h:${channel}:${heroId}`, LIMITS.actionsPerHeroMinute, MINUTE],
-      [`act:c:${channel}`, LIMITS.actionsPerChannelSecond, SECOND],
+      [`act:s:${session.hash}`, this.#lim.actionsPerSessionSecond, SECOND],
+      [`act:h:${channel}:${heroId}`, this.#lim.actionsPerHeroMinute, MINUTE],
+      [`act:c:${channel}`, this.#lim.actionsPerChannelSecond, SECOND],
     ];
     const wait = Math.max(...keys.map(([k, n, w]) => this.windows.check(k, n, w)));
     if (wait > 0) return refuse('rate_limited', { prefix, retryAfterMs: wait });
@@ -1029,12 +1298,18 @@ export class Hub {
       });
     });
     if (!answer) return refuse('no_answer', { prefix });
-    const { kind: _, id: __, ...rest } = answer;
-    return { status: rest.ok ? 200 : httpStatusOf(rest.code), body: rest };
+    return { status: answer.ok ? 200 : httpStatusOf(answer.code), body: answer };
   }
 
   /** For tests and the fake scripts. */
   stats() {
-    return { apps: this.#apps.size, pages: this.#pageCount, waiting: this.#waiting.size, unlocks: this.#unlocks.size };
+    return {
+      apps: this.#apps.size,
+      pages: this.#pageCount,
+      waiting: this.#waiting.size,
+      unlocks: this.#unlocks.size,
+      pending_writes: this.#pending.size,
+      storage_full: this.#storageFull,
+    };
   }
 }

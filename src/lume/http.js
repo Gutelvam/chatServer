@@ -63,6 +63,27 @@ function cookiesOf(request) {
 
 const addressOf = (request) => request.headers['fly-client-ip'] ?? request.socket.remoteAddress ?? 'unknown';
 
+/**
+ * The network a limit counts against (M4): an IPv4 address as is, an IPv6 address by its /64
+ * (one host gets a whole /64, so per-address limits would mean nothing there).
+ */
+export function netOf(address) {
+  let a = String(address ?? '').trim().toLowerCase();
+  if (a.startsWith('[') && a.endsWith(']')) a = a.slice(1, -1);
+  a = a.split('%')[0];
+  const mapped = a.match(/^(?:0{0,4}:){0,5}(?:0{0,4}:)?:?ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
+  if (mapped) return mapped[1];
+  if (!a.includes(':')) return a || 'unknown';
+  const halves = a.split('::');
+  if (halves.length > 2) return a;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const fill = halves.length === 2 ? Array(Math.max(0, 8 - left.length - right.length)).fill('0') : [];
+  const groups = [...left, ...fill, ...right].slice(0, 4);
+  if (groups.length < 4 || groups.some((g) => !/^[0-9a-f]{1,4}$/.test(g))) return a;
+  return `${groups.map((g) => parseInt(g, 16).toString(16)).join(':')}::/64`;
+}
+
 class BadRequest extends Error {}
 
 function readJson(request) {
@@ -108,6 +129,8 @@ export function createLume({
   now = Date.now,
   actionTimeoutMs = 8000,
   log = console,
+  limits = {},
+  maxPageCount = null,
 }) {
   const local = isLocalUrl(publicUrl);
   if (devJwks && !(dev && local)) {
@@ -117,9 +140,11 @@ export function createLume({
   if (dev) allowed.add(DEV_ORIGIN);
   const secure = !(dev && local);
   const keyRing = new KeyRing({ keys, url: keys ? null : keysUrl || null, devFile: devJwks, now });
-  const db = new LumeDb(dbPath ?? join(dataDir, 'lume.db'));
-  const hub = new Hub({ db, keys: keyRing, env, now, actionTimeoutMs, log });
-  const sockets = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
+  const db = new LumeDb(dbPath ?? join(dataDir, 'lume.db'), { maxPageCount });
+  const hub = new Hub({ db, keys: keyRing, env, now, actionTimeoutMs, log, limits });
+  // M4: pages never send anything big; the app sends a hero of up to 34 KB.
+  const appSockets = new WebSocketServer({ noServer: true, maxPayload: 40 * 1024 });
+  const pageSockets = new WebSocketServer({ noServer: true, maxPayload: 1024 });
 
   const cookie = (name, value, maxAge) =>
     `${name}=${value}; Path=/lume/v1; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`;
@@ -164,7 +189,7 @@ export function createLume({
   const routes = async (request, response, url) => {
     const path = url.pathname;
     const method = request.method;
-    const ip = addressOf(request);
+    const ip = netOf(addressOf(request));
 
     if (method === 'OPTIONS') {
       if (!cors(request, response)) {
@@ -215,6 +240,7 @@ export function createLume({
         browserHash: current.state === 'ok' ? current.session.hash : null,
         replaces: jar[UNLOCK_COOKIE],
       });
+      if (!started) return fail(response, 'busy');
       return send(response, 200, { code: started.code, expires_in_ms: started.expires_in_ms }, [
         cookie(UNLOCK_COOKIE, started.id, LIMITS.unlockTtlMs / 1000),
       ]);
@@ -256,7 +282,7 @@ export function createLume({
     const clear = cookie(SESSION_COOKIE, '', 0);
 
     if (method === 'GET' && path === '/lume/v1/sessions') {
-      const list = db.sessionsOf(session.platform, session.user_id).map((s) => ({
+      const list = hub.sessionsSharing(session).map((s) => ({
         sid: s.sid,
         ua: s.ua,
         current: s.hash === session.hash,
@@ -268,13 +294,13 @@ export function createLume({
     }
     if (editsLimited(response, session)) return;
     if (sidMatch) {
-      const target = db.sessionsOf(session.platform, session.user_id).find((s) => s.sid === sidMatch[1]);
+      const target = hub.sessionsSharing(session).find((s) => s.sid === sidMatch[1]);
       if (!target) return fail(response, 'not_found');
       hub.revokeSessions([target.hash]);
       return send(response, 200, { ok: true }, target.hash === session.hash ? [clear] : state.cookies);
     }
     if (path === '/lume/v1/sessions/revoke-all') {
-      const all = db.sessionsOf(session.platform, session.user_id).map((s) => s.hash);
+      const all = hub.sessionsSharing(session).map((s) => s.hash);
       hub.revokeSessions(all);
       return send(response, 200, { ok: true, revoked: all.length }, [clear]);
     }
@@ -290,6 +316,11 @@ export function createLume({
       return fail(response, 'bad_request');
     }
     if (typeof body?.private !== 'boolean') return fail(response, 'bad_request');
+    // M2: private at once; public again only from a session that proved more than one claim.
+    if (!body.private && db.isPrivate(session.platform, session.user_id)) {
+      const wait = hub.publicWait(session);
+      if (wait > 0) return fail(response, 'too_new_public', { retryAfterMs: wait });
+    }
     db.setPrivate(session.platform, session.user_id, body.private);
     hub.privacyChanged({ platform: session.platform, user_id: session.user_id });
     return send(response, 200, { ok: true, private: body.private }, state.cookies);
@@ -325,8 +356,13 @@ export function createLume({
       hub
         .verifyToken(token)
         .then((claims) => {
-          sockets.handleUpgrade(request, raw, head, (socket) => {
-            hub.attachApp(socket, { channel: channelKey(claims.sub), sub: claims.sub, expMs: claims.expMs });
+          appSockets.handleUpgrade(request, raw, head, (socket) => {
+            try {
+              hub.attachApp(socket, { channel: channelKey(claims.sub), sub: claims.sub, expMs: claims.expMs });
+            } catch (error) {
+              log.error(`lume app attach failed: ${error?.name ?? 'error'}`);
+              socket.close(1011, 'unavailable');
+            }
           });
         })
         .catch((error) => {
@@ -347,15 +383,27 @@ export function createLume({
         refuse(raw, 400);
         return true;
       }
-      const ip = addressOf(request);
-      const room = hub.pageSocketRoom(ip);
+      const net = netOf(addressOf(request));
+      const room = hub.pageSocketRoom(net);
       if (room) {
         refuse(raw, room);
         return true;
       }
-      const state = hub.sessionFor(cookiesOf(request)[SESSION_COOKIE]);
-      sockets.handleUpgrade(request, raw, head, (socket) => {
-        hub.attachPage(socket, { platform, userId, session: state.state === 'ok' ? state.session : null, ip });
+      let state;
+      try {
+        state = hub.sessionFor(cookiesOf(request)[SESSION_COOKIE]);
+      } catch (error) {
+        log.error(`lume page upgrade failed: ${error?.name ?? 'error'}`);
+        refuse(raw, 503);
+        return true;
+      }
+      pageSockets.handleUpgrade(request, raw, head, (socket) => {
+        try {
+          hub.attachPage(socket, { platform, userId, session: state.state === 'ok' ? state.session : null, net });
+        } catch (error) {
+          log.error(`lume page attach failed: ${error?.name ?? 'error'}`);
+          socket.close(1011, 'unavailable');
+        }
       });
       return true;
     }
@@ -370,7 +418,7 @@ export function createLume({
     close() {
       hub.close();
       keyRing.close();
-      for (const socket of sockets.clients) socket.terminate();
+      for (const socket of [...appSockets.clients, ...pageSockets.clients]) socket.terminate();
       db.close();
     },
   };

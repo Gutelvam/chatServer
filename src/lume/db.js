@@ -9,12 +9,13 @@ import { slugOf } from './ids.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 export const RETENTION_MS = 90 * DAY_MS;
-export const MAX_HEROES_PER_CHANNEL = 5000;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS channels (channel TEXT PRIMARY KEY, status_json TEXT, seen_ms INTEGER NOT NULL);
+-- hash and bytes sit before json so reading them never walks json's overflow pages.
 CREATE TABLE IF NOT EXISTS heroes (channel TEXT NOT NULL, hero_id TEXT NOT NULL, season INTEGER NOT NULL,
-  rev INTEGER NOT NULL, json TEXT, banned INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL,
+  rev INTEGER NOT NULL, banned INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL,
+  hash TEXT, bytes INTEGER NOT NULL DEFAULT 0, json TEXT,
   PRIMARY KEY (channel, hero_id));
 CREATE TABLE IF NOT EXISTS accounts (platform TEXT NOT NULL, user_id TEXT NOT NULL, channel TEXT NOT NULL,
   hero_id TEXT NOT NULL, slug TEXT NOT NULL, PRIMARY KEY (platform, user_id, channel));
@@ -31,19 +32,35 @@ CREATE TABLE IF NOT EXISTS privacy (platform TEXT NOT NULL, user_id TEXT NOT NUL
   PRIMARY KEY (platform, user_id));
 `;
 
-const parse = (text) => (text == null ? null : JSON.parse(text));
+/** A stored JSON that no longer parses reads as missing: one bad row never breaks a page. */
+const parse = (text) => {
+  if (text == null) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+};
 const accountOf = (row) => ({ platform: row.platform, user_id: row.user_id });
 
 export class LumeDb {
   #db;
   #q;
 
-  /** `path`: a file, or ':memory:'. */
-  constructor(path) {
+  /** `path`: a file, or ':memory:'. `maxPageCount`: tests only (simulates a full disk). */
+  constructor(path, { maxPageCount = null } = {}) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
     this.#db = new DatabaseSync(path);
     this.#db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
     this.#db.exec(SCHEMA);
+    // A database made before hash/bytes existed gets them (at the end of the row: slower, still right).
+    const columns = this.#db.prepare('PRAGMA table_info(heroes)').all().map((c) => c.name);
+    if (!columns.includes('hash')) this.#db.exec('ALTER TABLE heroes ADD COLUMN hash TEXT');
+    if (!columns.includes('bytes')) {
+      this.#db.exec('ALTER TABLE heroes ADD COLUMN bytes INTEGER NOT NULL DEFAULT 0');
+      this.#db.exec('UPDATE heroes SET bytes = COALESCE(LENGTH(CAST(json AS BLOB)), 0)');
+    }
+    if (maxPageCount) this.#db.exec(`PRAGMA max_page_count = ${Number(maxPageCount)}`);
     const p = (sql) => this.#db.prepare(sql);
     this.#q = {
       channel: p('SELECT status_json, seen_ms FROM channels WHERE channel = ?'),
@@ -53,16 +70,20 @@ export class LumeDb {
       ),
       touchChannel: p('UPDATE channels SET seen_ms = ? WHERE channel = ?'),
       countHeroes: p('SELECT COUNT(*) AS n FROM heroes WHERE channel = ? AND banned = 0'),
-      countAll: p('SELECT COUNT(*) AS n FROM heroes WHERE channel = ?'),
+      stats: p('SELECT COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS b FROM heroes WHERE channel = ? AND banned = 0'),
       hero: p('SELECT season, rev, json, banned, updated_ms FROM heroes WHERE channel = ? AND hero_id = ?'),
+      meta: p('SELECT rev, banned, hash, bytes FROM heroes WHERE channel = ? AND hero_id = ?'),
       putHero: p(
-        'INSERT INTO heroes (channel, hero_id, season, rev, json, banned, updated_ms) VALUES (?, ?, ?, ?, ?, 0, ?) ' +
+        'INSERT INTO heroes (channel, hero_id, season, rev, banned, updated_ms, hash, bytes, json) ' +
+          'VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?) ' +
           'ON CONFLICT(channel, hero_id) DO UPDATE SET season = excluded.season, rev = excluded.rev, ' +
-          'json = excluded.json, banned = 0, updated_ms = excluded.updated_ms',
+          'banned = 0, updated_ms = excluded.updated_ms, hash = excluded.hash, bytes = excluded.bytes, json = excluded.json',
       ),
-      tombstone: p('UPDATE heroes SET json = NULL, banned = 1, updated_ms = ? WHERE channel = ? AND hero_id = ?'),
+      tombstone: p(
+        'UPDATE heroes SET json = NULL, hash = NULL, bytes = 0, banned = 1, updated_ms = ? WHERE channel = ? AND hero_id = ?',
+      ),
       deleteHero: p('DELETE FROM heroes WHERE channel = ? AND hero_id = ?'),
-      oldest: p('SELECT hero_id FROM heroes WHERE channel = ? ORDER BY updated_ms ASC LIMIT ?'),
+      hasAccount: p('SELECT 1 AS y FROM accounts WHERE platform = ? AND user_id = ? AND channel = ?'),
       seasonHeroes: p('SELECT hero_id FROM heroes WHERE channel = ? AND season < ?'),
       heroAccounts: p('SELECT platform, user_id FROM accounts WHERE channel = ? AND hero_id = ?'),
       deleteHeroAccounts: p('DELETE FROM accounts WHERE channel = ? AND hero_id = ?'),
@@ -102,7 +123,12 @@ export class LumeDb {
       this.#db.exec('COMMIT');
       return result;
     } catch (error) {
-      this.#db.exec('ROLLBACK');
+      // SQLite may already have rolled back (SQLITE_FULL does): never let that hide the real error.
+      try {
+        this.#db.exec('ROLLBACK');
+      } catch {
+        // nothing left to undo
+      }
       throw error;
     }
   }
@@ -131,10 +157,12 @@ export class LumeDb {
   hero(channel, heroId) {
     const row = this.#q.hero.get(channel, heroId);
     if (!row) return null;
+    const hero = parse(row.json);
+    if (hero === undefined) return null;
     return {
       season: Number(row.season),
       rev: Number(row.rev),
-      hero: parse(row.json),
+      hero,
       banned: row.banned === 1,
       updated_ms: Number(row.updated_ms),
     };
@@ -144,32 +172,54 @@ export class LumeDb {
     return this.#q.heroAccounts.all(channel, heroId).map(accountOf);
   }
 
+  /** What the relay needs to compare a new snapshot with, without reading its JSON. */
+  heroMeta(channel, heroId) {
+    const row = this.#q.meta.get(channel, heroId);
+    if (!row) return null;
+    return { rev: Number(row.rev), banned: row.banned === 1, hash: row.hash ?? null, bytes: Number(row.bytes) };
+  }
+
+  /** Live (not banned) heroes of a channel and their stored bytes. */
+  channelStats(channel) {
+    const row = this.#q.stats.get(channel);
+    return { count: Number(row.n), bytes: Number(row.b) };
+  }
+
+  hasAccountIn(platform, userId, channel) {
+    return Boolean(this.#q.hasAccount.get(platform, userId, channel));
+  }
+
   /**
-   * Stores a snapshot and rewrites its accounts. Returns the accounts it had before (to tell pages
-   * that lost it) and the heroes evicted by the per-channel cap.
+   * Stores one snapshot (`w`: {hero, json, hash, bytes}) and rewrites its accounts. Returns the
+   * accounts it had before, to tell pages that lost it.
    */
-  putHero(channel, hero, nowMs) {
+  putHero(channel, w, nowMs) {
     return this.#tx(() => {
-      const before = this.heroAccounts(channel, hero.hero_id);
-      const isNew = !this.#q.hero.get(channel, hero.hero_id);
-      this.#q.putHero.run(channel, hero.hero_id, hero.season, hero.rev, JSON.stringify(hero), nowMs);
-      this.#q.deleteHeroAccounts.run(channel, hero.hero_id);
-      for (const { platform, user_id: userId } of hero.accounts) {
-        this.#q.putAccount.run(platform, userId, channel, hero.hero_id, slugOf(platform, userId));
+      const before = this.heroAccounts(channel, w.hero.hero_id);
+      this.#put(channel, w, nowMs);
+      this.#q.deleteHeroAccounts.run(channel, w.hero.hero_id);
+      for (const { platform, user_id: userId } of w.hero.accounts) {
+        this.#q.putAccount.run(platform, userId, channel, w.hero.hero_id, slugOf(platform, userId));
       }
-      const evicted = [];
-      if (isNew) {
-        const over = Number(this.#q.countAll.get(channel).n) - MAX_HEROES_PER_CHANNEL;
-        if (over > 0) {
-          for (const { hero_id: id } of this.#q.oldest.all(channel, over)) {
-            evicted.push({ hero_id: id, accounts: this.heroAccounts(channel, id) });
-            this.#q.deleteHero.run(channel, id);
-            this.#q.deleteHeroAccounts.run(channel, id);
-          }
-        }
-      }
-      return { before, evicted };
+      return before;
     });
+  }
+
+  /** Several snapshots whose accounts did not change ([{channel, hero, json, hash, bytes, now}]), one transaction. */
+  putHeroes(batch) {
+    this.#tx(() => {
+      for (const w of batch) this.#put(w.channel, w, w.now);
+    });
+  }
+
+  #put(channel, w, nowMs) {
+    this.#q.putHero.run(channel, w.hero.hero_id, w.hero.season, w.hero.rev, nowMs, w.hash, w.bytes, w.json);
+  }
+
+  /** Bytes the database really uses (free pages excluded). */
+  storageBytes() {
+    const one = (pragma) => Number(Object.values(this.#db.prepare(`PRAGMA ${pragma}`).get())[0]);
+    return (one('page_count') - one('freelist_count')) * one('page_size');
   }
 
   /** Banned: data dropped, the row and its accounts kept as a tombstone. */
