@@ -237,6 +237,8 @@ function isForgeAsk(ask) {
       );
     case 'recycle':
       return isBag(ask.bag) && isFp(ask.fp);
+    case 'recycle_bulk':
+      return ask.upto === 'common' || ask.upto === 'uncommon';
     case 'refine':
       return isTarget(ask.target);
     case 'inherit':
