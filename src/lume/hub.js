@@ -222,6 +222,8 @@ const RARITY = /^[a-z_]{1,24}$/;
 const isFp = (v) => typeof v === 'string' && /^[0-9a-f]{16}$/.test(v);
 const isBag = (v) => isInt(v, 1) && v <= 10_000;
 const isBagRef = (v) => v && typeof v === 'object' && isBag(v.bag) && isFp(v.fp);
+/** The raid exchange's offers (app forge.rs RaidOffer ids; add-chat-game-raid). */
+const RAID_OFFERS = ['lamina_dos_sinos', 'kabuto_dos_sinos', 'couraca_dos_sinos', 'omamori_dos_sinos', 'pedra', 'fita_do_canal', 'centopeia_calada'];
 const isTarget = (v) => isBagRef(v) || (v && typeof v === 'object' && SLOTS.includes(v.worn) && isFp(v.fp));
 
 function isForgeAsk(ask) {
@@ -245,6 +247,10 @@ function isForgeAsk(ask) {
       return isBagRef(ask.from) && isTarget(ask.into);
     case 'reroll':
       return isTarget(ask.target) && isInt(ask.index, 1) && ask.index <= 16 && AFFIXES.includes(ask.to);
+    case 'enhance':
+      return isTarget(ask.target);
+    case 'raid_exchange':
+      return RAID_OFFERS.includes(ask.offer);
     default:
       return false;
   }

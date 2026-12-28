@@ -81,6 +81,12 @@ const item = shape({
     ),
   ),
   rerolled: opt(bool),
+  // Aprimorar +1..+5 (app add-item-enhancement): the level and what the next one costs (null at +5).
+  plus: opt(num),
+  plus_next_stones: optNull(num),
+  plus_next_essence: optNull(num),
+  // Item grades (app add-item-grades): 0 none, 1 [S], 2 [SS], 3 [SSS].
+  grade: opt(num),
 });
 
 const attribute = shape({ points: opt(num), next_cost: optNull(num), cap: opt(num) });
@@ -111,6 +117,12 @@ const heroShape = shape({
   gold: opt(num),
   essence: opt(num),
   cores: opt(list(num, 3)),
+  // Pedras de Afinação (enhancement) and the raid's currency and counter (add-chat-game-raid,
+  // add-item-grades): flat numbers.
+  stones: opt(num),
+  raid_lumes: opt(num),
+  raid_stones: opt(num),
+  raid_pity: opt(num),
   attributes: opt((v) => {
     if (!plain(v)) no();
     const out = {};
@@ -142,6 +154,24 @@ const heroShape = shape({
 
 const coresCost = shape({ tier: num, amount: num });
 
+const raidVote = shape({ seconds_left: opt(num), joined: opt(num), needed: opt(num) });
+const raidState = shape({
+  raid: opt(id),
+  stage: opt(num),
+  wave: opt(id),
+  elapsed_s: opt(num),
+  seconds_left: opt(num),
+  boss_phase: opt(num),
+  comeback: opt(bool),
+  boss_hp: opt(num),
+  boss_max_hp: opt(num),
+  enrage_level: opt(num),
+  final_toll: opt(bool),
+  larvae_alive: opt(num),
+  entrants: opt(num),
+  visitors: opt(num),
+});
+
 const channelShape = shape({
   proto: (v) => (Number.isSafeInteger(v) && v >= 0 ? v : no()),
   app_version: opt(text(32)),
@@ -172,6 +202,13 @@ const channelShape = shape({
   classes_open: opt(list(id, 8)),
   forge_ilvl: opt(num),
   inventory_cap: opt(num),
+  // "Bônus da trupe" (app add-chat-game-group-bonus): seconds left of each, 0 = off.
+  bonus_fury_s: opt(num),
+  bonus_wall_s: opt(num),
+  bonus_breath_s: opt(num),
+  // The raid (app add-chat-game-raid): the vote while it is open, the raid while it runs.
+  raid_vote: optNull(raidVote),
+  raid: optNull(raidState),
   forge_catalog: opt((v) => {
     if (!plain(v) || Object.keys(v).length > 8) no();
     const out = {};
@@ -200,11 +237,19 @@ const quoteShape = shape({
   cores_cost: optNull(coresCost),
   essence_gain: opt(num),
   cores_gain: opt(num),
+  stones_cost: opt(num),
+  stones_gain: opt(num),
+  lumes_cost: opt(num),
+  lumes_gain: opt(num),
+  /** The exchange's offer id (raid_exchange) and a cosmetic it gives, if any. */
+  offer: opt(id),
+  /** A warning the page must show before confirming, e.g. `grade_lost` (inherit from a graded item). */
+  warning: optNull(id),
   result: optNull(item),
   source: optNull(item),
   target: optNull(item),
   needs_typed: optNull(text(32)),
-  balance_after: optNull(shape({ essence: opt(num), cores: opt(list(num, 3)) })),
+  balance_after: optNull(shape({ essence: opt(num), cores: opt(list(num, 3)), stones: opt(num), raid_lumes: opt(num) })),
 });
 
 const resultShape = shape({

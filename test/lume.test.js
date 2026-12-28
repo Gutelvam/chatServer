@@ -855,6 +855,70 @@ test('an up that buys nothing comes back ok:false with its rule; a forge piece i
   assert.equal((await quote).body.rule, 'not_enough_essence');
 });
 
+test('0.1.101: enhance and raid exchange asks pass; plus, grade, stones, bonus and raid fields reach the page', async () => {
+  await start();
+  const visitor = await page();
+  const a = await app();
+  const status = {
+    ...CHANNEL,
+    bonus_fury_s: 240, bonus_wall_s: 0, bonus_breath_s: 615,
+    raid_vote: null,
+    raid: { raid: 'templo_dos_sinos', stage: 4, wave: 'ninho', boss_phase: 2, comeback: false, boss_hp: 5200, boss_max_hp: 18000, larvae_alive: 3, entrants: 6, visitors: 2, final_toll: false, junk: '<b>' },
+  };
+  const item = { ...ANA.worn[0], plus: 3, plus_next_stones: 5, plus_next_essence: 125, grade: 2 };
+  const maxed = { ...ANA.worn[0], fp: 'ffeeddccbbaa9988', plus: 5, plus_next_stones: null, plus_next_essence: null, grade: 0 };
+  await heroIn(a, { ...ANA, worn: [item, ...ANA.worn.slice(1)], bag: [maxed], stones: 7, raid_lumes: 180, raid_stones: 7, raid_pity: 12 }, status);
+  await until('hero pushed', () => visitor.has('hero').length >= 1);
+  const shown = visitor.has('hero').at(-1).hero;
+  assert.deepEqual([shown.worn[0].plus, shown.worn[0].plus_next_stones, shown.worn[0].plus_next_essence, shown.worn[0].grade], [3, 5, 125, 2]);
+  assert.deepEqual([shown.bag[0].plus_next_stones, shown.bag[0].plus_next_essence], [null, null]);
+  assert.deepEqual([shown.stones, shown.raid_lumes, shown.raid_stones, shown.raid_pity], [7, 180, 7, 12]);
+  a.send(status);
+  await until('channel pushed', () => visitor.has('channel').some((f) => f.status?.raid));
+  const ch = visitor.has('channel').findLast((f) => f.status?.raid).status;
+  assert.deepEqual([ch.bonus_fury_s, ch.bonus_wall_s, ch.bonus_breath_s], [240, 0, 615]);
+  assert.equal(ch.raid.wave, 'ninho');
+  assert.equal(ch.raid.boss_phase, 2);
+  assert.equal('junk' in ch.raid, false);
+  assert.equal(ch.raid_vote, null);
+  // A plus that isn't a number refuses the hero.
+  let after = a.got.length;
+  a.send({ kind: 'hero', hero: { ...ANA, worn: [{ ...ANA.worn[0], plus: '<b>5</b>' }] } });
+  assert.equal((await a.next('error', after)).about, 'hero');
+
+  const s = await unlock(a);
+  const enhance = act(s.cookie, { type: 'forge_quote', ask: { mode: 'enhance', target: { worn: 'weapon', fp: item.fp } } });
+  const f = await a.next('action');
+  assert.equal(f.action.ask.mode, 'enhance');
+  a.send({
+    kind: 'action_result', id: f.id, ok: true, text_pt: 'ok', text_en: 'ok', rev: 2,
+    quote: { quote_id: 'q_e', mode: 'enhance', essence_cost: 125, stones_cost: 5, stones_gain: 0, result: { ...item, plus: 4 }, balance_after: { essence: 10, cores: [0, 0, 0], stones: 2 } },
+  });
+  const q = (await enhance).body.quote;
+  assert.deepEqual([q.stones_cost, q.result.plus, q.balance_after.stones], [5, 4, 2]);
+
+  offset += 2000;
+  const refused = act(s.cookie, { type: 'forge_quote', ask: { mode: 'enhance', target: { bag: 1, fp: maxed.fp } } });
+  const g = await a.next('action', a.got.indexOf(f) + 1);
+  a.send({ kind: 'action_result', id: g.id, ok: false, code: 'rule', rule: 'max_plus', text_pt: 'x', text_en: 'y', rev: 2, quote: null });
+  assert.equal((await refused).body.rule, 'max_plus');
+
+  offset += 2000;
+  const swap = act(s.cookie, { type: 'forge_quote', ask: { mode: 'raid_exchange', offer: 'kabuto_dos_sinos' } });
+  const x = await a.next('action', a.got.indexOf(g) + 1);
+  assert.equal(x.action.ask.offer, 'kabuto_dos_sinos');
+  a.send({ kind: 'action_result', id: x.id, ok: false, code: 'rule', rule: 'not_enough_stones', text_pt: 'x', text_en: 'y', rev: 2, quote: null });
+  assert.equal((await swap).body.rule, 'not_enough_stones');
+
+  // Unknown offers and enhance without a target never reach the app.
+  offset += 2000;
+  after = a.got.length;
+  assert.equal((await act(s.cookie, { type: 'forge_quote', ask: { mode: 'raid_exchange', offer: 'espada_lendaria' } })).body.code, 'bad_request');
+  offset += 2000;
+  assert.equal((await act(s.cookie, { type: 'forge_quote', ask: { mode: 'enhance' } })).body.code, 'bad_request');
+  assert.equal(a.got.slice(after).some((fr) => fr.kind === 'action'), false);
+});
+
 // ---------------------------------------------------------------------------------------------
 // Pre-release review fixes (docs-guia/painel-0.1.98.md: C1, M1–M5).
 
