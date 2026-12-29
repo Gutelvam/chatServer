@@ -934,6 +934,76 @@ test('0.1.101: enhance and raid exchange asks pass; plus, grade, stones, bonus a
   assert.equal(a.got.slice(after).some((fr) => fr.kind === 'action'), false);
 });
 
+test('0.1.102: class Bell sets reach the page; raid_recast passes, waits when it spends, and is checked', async () => {
+  await start();
+  const visitor = await page();
+  const a = await app();
+  const byClass = {
+    samurai: { id: 'kabuto_dos_sinos', name_pt: 'Kabuto dos Sinos', name_en: 'Bell Kabuto', icon: 'sam_kabuto.png' },
+    ninja: { id: 'capuz_do_sino_calado', name_pt: 'Capuz do Sino Calado', name_en: 'Silenced Bell Hood', icon: 'nin_capuz.png', junk: '<b>' },
+  };
+  const status = {
+    ...CHANNEL,
+    raid_vote: null,
+    raid: null,
+    raid_exchange: [
+      { id: 'kabuto_dos_sinos', name_pt: 'Kabuto dos Sinos', name_en: 'Bell Kabuto', cost: 150, kind: 'piece', by_class: byClass },
+      { id: 'pedra', name_pt: 'Pedra', name_en: 'Stone', cost: 30, kind: 'stone', by_class: null },
+    ],
+  };
+  const piece = { ...ANA.worn[0], set_class: 'samurai', grade: 'S' };
+  await heroIn(a, { ...ANA, worn: [piece, ...ANA.worn.slice(1)], bell_recasts_free: 2, raid_lumes: 60 }, status);
+  await until('hero pushed', () => visitor.has('hero').length >= 1);
+  const shown = visitor.has('hero').at(-1).hero;
+  assert.equal(shown.worn[0].set_class, 'samurai');
+  assert.equal(shown.bell_recasts_free, 2);
+  a.send(status);
+  await until('channel pushed', () => visitor.has('channel').some((f) => f.status?.raid_exchange?.[0]?.by_class));
+  const ch = visitor.has('channel').findLast((f) => f.status?.raid_exchange?.[0]?.by_class).status;
+  assert.deepEqual(ch.raid_exchange[0].by_class.ninja, { id: 'capuz_do_sino_calado', name_pt: 'Capuz do Sino Calado', name_en: 'Silenced Bell Hood', icon: 'nin_capuz.png' });
+  assert.equal(ch.raid_exchange[1].by_class, null);
+  // An icon that is not a plain .png name refuses the frame.
+  let bad = a.got.length;
+  a.send({ ...status, raid_exchange: [{ ...status.raid_exchange[0], by_class: { ninja: { id: 'x', icon: '../a.png' } } }] });
+  assert.equal((await a.next('error', bad)).about, 'channel');
+
+  const s = await unlock(a);
+  // The quote spends nothing, so a new browser may ask it at once.
+  const quote = act(s.cookie, { type: 'raid_recast', target: { worn: 'weapon', fp: piece.fp }, class: 'ninja', quote: true });
+  const f = await a.next('action');
+  assert.equal(f.action.type, 'raid_recast');
+  assert.equal(f.action.class, 'ninja');
+  a.send({
+    kind: 'action_result', id: f.id, ok: true, text_pt: 'Refundir: ...', text_en: 'Recast: ...', rev: 2,
+    quote: { mode: 'recast', class: 'ninja', free: true, lumes_cost: 0, free_left: 2, result: { ...piece, set_class: 'ninja' } },
+  });
+  const q = (await quote).body.quote;
+  assert.deepEqual([q.mode, q.class, q.free, q.free_left, q.result.set_class], ['recast', 'ninja', true, 2, 'ninja']);
+  // The recast itself waits like the forge.
+  offset += 2000;
+  assert.equal((await act(s.cookie, { type: 'raid_recast', target: { worn: 'weapon', fp: piece.fp } })).body.code, 'too_new');
+  offset += 11 * 60 * 1000;
+  const done = act(s.cookie, { type: 'raid_recast', target: { worn: 'weapon', fp: piece.fp } });
+  const g = await a.next('action', a.got.indexOf(f) + 1);
+  a.send({ kind: 'action_result', id: g.id, ok: false, code: 'rule', rule: 'nothing_to_do', text_pt: 'x', text_en: 'y', rev: 2, quote: null });
+  assert.equal((await done).body.rule, 'nothing_to_do');
+  // New class offers pass; a bad class or target never reaches the app.
+  offset += 2000;
+  const buy = act(s.cookie, { type: 'raid_exchange', offer: 'guizo_calado' });
+  const x = await a.next('action', a.got.indexOf(g) + 1);
+  assert.equal(x.action.offer, 'guizo_calado');
+  a.send({ kind: 'action_result', id: x.id, ok: false, code: 'rule', rule: 'not_enough_lumes', text_pt: 'x', text_en: 'y', rev: 2, quote: null });
+  assert.equal((await buy).body.rule, 'not_enough_lumes');
+  offset += 2000;
+  const after = a.got.length;
+  assert.equal((await act(s.cookie, { type: 'raid_recast', target: { worn: 'weapon', fp: piece.fp }, class: 'ronin' })).body.code, 'bad_request');
+  offset += 2000;
+  assert.equal((await act(s.cookie, { type: 'raid_recast', target: { bag: 0, fp: piece.fp } })).body.code, 'bad_request');
+  offset += 2000;
+  assert.equal((await act(s.cookie, { type: 'raid_recast', target: { worn: 'weapon', fp: piece.fp }, quote: 'yes' })).body.code, 'bad_request');
+  assert.equal(a.got.slice(after).some((fr) => fr.kind === 'action'), false);
+});
+
 // ---------------------------------------------------------------------------------------------
 // Pre-release review fixes (docs-guia/painel-0.1.98.md: C1, M1–M5).
 

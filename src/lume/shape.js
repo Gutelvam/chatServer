@@ -87,6 +87,8 @@ const item = shape({
   plus_next_essence: optNull(num),
   // Item grades (app add-item-grades): "S" | "SS" | "SSS", null without one.
   grade: optNull((v) => (v === 'S' || v === 'SS' || v === 'SSS' ? v : no())),
+  // The class a raid piece or charm is for (add-raid-class-sets: the page's Refundir); else null.
+  set_class: optNull(id),
 });
 
 const attribute = shape({ points: opt(num), next_cost: optNull(num), cap: opt(num) });
@@ -125,6 +127,8 @@ const heroShape = shape({
   raid_pity: opt(num),
   // The raid cosmetics the hero bought (fita_do_canal, centopeia_calada).
   raid_cosmetics: opt(list(id, 16)),
+  // Free Refundir left (add-raid-class-sets).
+  bell_recasts_free: opt(num),
   attributes: opt((v) => {
     if (!plain(v)) no();
     const out = {};
@@ -162,6 +166,20 @@ const raidOffer = shape({
   name_en: opt(text(NAME)),
   cost: num,
   kind: opt((v) => (['piece', 'charm', 'stone', 'cosmetic'].includes(v) ? v : no())),
+  // Each class's piece or charm (add-raid-class-sets): {samurai: {id, name_pt, name_en, icon}, ...}.
+  by_class: optNull((v) => {
+    if (!plain(v) || Object.keys(v).length > 8) no();
+    const out = {};
+    for (const k of Object.keys(v)) {
+      out[id(k)] = shape({
+        id,
+        name_pt: opt(text(NAME)),
+        name_en: opt(text(NAME)),
+        icon: opt((x) => (typeof x === 'string' && /^[a-z0-9_]{1,48}\.png$/.test(x) ? x : no())),
+      })(v[k]);
+    }
+    return out;
+  }),
 });
 const raidVote = shape({ seconds_left: opt(num), joined: opt(num), needed: opt(num) });
 const raidState = shape({
@@ -244,6 +262,8 @@ const quoteShape = shape({
   quote_id: opt((v) => (typeof v === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(v) ? v : no())),
   expires_in_ms: opt(num),
   mode: opt(id),
+  // Refundir (add-raid-class-sets): the class it goes to and whether it is one of the free ones.
+  class: opt(id),
   essence_cost: opt(num),
   cores_cost: optNull(coresCost),
   essence_gain: opt(num),

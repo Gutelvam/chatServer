@@ -223,7 +223,15 @@ const isFp = (v) => typeof v === 'string' && /^[0-9a-f]{16}$/.test(v);
 const isBag = (v) => isInt(v, 1) && v <= 10_000;
 const isBagRef = (v) => v && typeof v === 'object' && isBag(v.bag) && isFp(v.fp);
 /** The raid exchange's offers (app forge.rs RaidOffer ids; add-chat-game-raid). */
-const RAID_OFFERS = ['lamina_dos_sinos', 'kabuto_dos_sinos', 'couraca_dos_sinos', 'omamori_dos_sinos', 'pedra', 'fita_do_canal', 'centopeia_calada'];
+// One Bell set and charm per class (add-raid-class-sets): any piece id buys that slot of the
+// hero's own class's set, any charm id the hero's class's charm.
+const RAID_OFFERS = [
+  'lamina_dos_sinos', 'kabuto_dos_sinos', 'couraca_dos_sinos', 'omamori_dos_sinos',
+  'kunais_de_guizo', 'capuz_do_sino_calado', 'colete_de_bronze_mudo', 'guizo_calado',
+  'bastao_de_kagura', 'coroa_de_sininhos', 'tunica_dos_sinos', 'omamori_da_kagura',
+  'pincel_do_badalo', 'eboshi_do_sino', 'robe_dos_sutras', 'sutra_do_sino',
+  'pedra', 'fita_do_canal', 'centopeia_calada',
+];
 const isTarget = (v) => isBagRef(v) || (v && typeof v === 'object' && SLOTS.includes(v.worn) && isFp(v.fp));
 
 function isForgeAsk(ask) {
@@ -278,6 +286,13 @@ export function isAction(action) {
     case 'raid_exchange':
       // Done at once by the app (no quote): the page asks its own "sure?" first.
       return RAID_OFFERS.includes(action.offer);
+    case 'raid_recast':
+      // Refundir: a raid piece or charm to another class's Bell set; `quote: true` only asks.
+      return (
+        isTarget(action.target) &&
+        (action.class === undefined || CLASSES.includes(action.class)) &&
+        (action.quote === undefined || typeof action.quote === 'boolean')
+      );
     case 'forge_confirm':
       return (
         typeof action.quote_id === 'string' &&
@@ -1277,7 +1292,11 @@ export class Hub {
     // 5. new browser
     const now = this.#now();
     const age = now - session.created_ms;
-    if ((action.type === 'forge_confirm' || action.type === 'raid_exchange') && age < this.#lim.forgeWaitMs) {
+    const spends =
+      action.type === 'forge_confirm' ||
+      action.type === 'raid_exchange' ||
+      (action.type === 'raid_recast' && action.quote !== true);
+    if (spends && age < this.#lim.forgeWaitMs) {
       return refuse('too_new', { prefix, retryAfterMs: this.#lim.forgeWaitMs - age });
     }
     // 6. limits: every window is checked before any is counted
