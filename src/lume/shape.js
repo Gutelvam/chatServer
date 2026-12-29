@@ -85,8 +85,8 @@ const item = shape({
   plus: opt(num),
   plus_next_stones: optNull(num),
   plus_next_essence: optNull(num),
-  // Item grades (app add-item-grades): 0 none, 1 [S], 2 [SS], 3 [SSS].
-  grade: opt(num),
+  // Item grades (app add-item-grades): "S" | "SS" | "SSS", null without one.
+  grade: optNull((v) => (v === 'S' || v === 'SS' || v === 'SSS' ? v : no())),
 });
 
 const attribute = shape({ points: opt(num), next_cost: optNull(num), cap: opt(num) });
@@ -123,6 +123,8 @@ const heroShape = shape({
   raid_lumes: opt(num),
   raid_stones: opt(num),
   raid_pity: opt(num),
+  // The raid cosmetics the hero bought (fita_do_canal, centopeia_calada).
+  raid_cosmetics: opt(list(id, 16)),
   attributes: opt((v) => {
     if (!plain(v)) no();
     const out = {};
@@ -154,6 +156,13 @@ const heroShape = shape({
 
 const coresCost = shape({ tier: num, amount: num });
 
+const raidOffer = shape({
+  id,
+  name_pt: opt(text(NAME)),
+  name_en: opt(text(NAME)),
+  cost: num,
+  kind: opt((v) => (['piece', 'charm', 'stone', 'cosmetic'].includes(v) ? v : no())),
+});
 const raidVote = shape({ seconds_left: opt(num), joined: opt(num), needed: opt(num) });
 const raidState = shape({
   raid: opt(id),
@@ -209,6 +218,8 @@ const channelShape = shape({
   // The raid (app add-chat-game-raid): the vote while it is open, the raid while it runs.
   raid_vote: optNull(raidVote),
   raid: optNull(raidState),
+  // What the Lumes exchange sells (fixed costs; page action raid_exchange).
+  raid_exchange: opt(list(raidOffer, 16)),
   forge_catalog: opt((v) => {
     if (!plain(v) || Object.keys(v).length > 8) no();
     const out = {};

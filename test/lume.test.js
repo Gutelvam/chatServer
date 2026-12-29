@@ -863,14 +863,20 @@ test('0.1.101: enhance and raid exchange asks pass; plus, grade, stones, bonus a
     ...CHANNEL,
     bonus_fury_s: 240, bonus_wall_s: 0, bonus_breath_s: 615,
     raid_vote: null,
+    raid_exchange: [
+      { id: 'kabuto_dos_sinos', name_pt: 'Kabuto dos Sinos', name_en: 'Bell Kabuto', cost: 150, kind: 'piece' },
+      { id: 'fita_do_canal', name_pt: 'Fita do canal', name_en: 'Channel ribbon', cost: 40, kind: 'cosmetic' },
+    ],
     raid: { raid: 'templo_dos_sinos', stage: 4, wave: 'ninho', boss_phase: 2, comeback: false, boss_hp: 5200, boss_max_hp: 18000, larvae_alive: 3, entrants: 6, visitors: 2, final_toll: false, junk: '<b>' },
   };
-  const item = { ...ANA.worn[0], plus: 3, plus_next_stones: 5, plus_next_essence: 125, grade: 2 };
-  const maxed = { ...ANA.worn[0], fp: 'ffeeddccbbaa9988', plus: 5, plus_next_stones: null, plus_next_essence: null, grade: 0 };
-  await heroIn(a, { ...ANA, worn: [item, ...ANA.worn.slice(1)], bag: [maxed], stones: 7, raid_lumes: 180, raid_stones: 7, raid_pity: 12 }, status);
+  const item = { ...ANA.worn[0], plus: 3, plus_next_stones: 5, plus_next_essence: 125, grade: 'SS' };
+  const maxed = { ...ANA.worn[0], fp: 'ffeeddccbbaa9988', plus: 5, plus_next_stones: null, plus_next_essence: null, grade: null };
+  await heroIn(a, { ...ANA, worn: [item, ...ANA.worn.slice(1)], bag: [maxed], stones: 7, raid_lumes: 180, raid_stones: 7, raid_pity: 12, raid_cosmetics: ['fita_do_canal'] }, status);
   await until('hero pushed', () => visitor.has('hero').length >= 1);
   const shown = visitor.has('hero').at(-1).hero;
-  assert.deepEqual([shown.worn[0].plus, shown.worn[0].plus_next_stones, shown.worn[0].plus_next_essence, shown.worn[0].grade], [3, 5, 125, 2]);
+  assert.deepEqual([shown.worn[0].plus, shown.worn[0].plus_next_stones, shown.worn[0].plus_next_essence, shown.worn[0].grade], [3, 5, 125, 'SS']);
+  assert.equal(shown.bag[0].grade, null);
+  assert.deepEqual(shown.raid_cosmetics, ['fita_do_canal']);
   assert.deepEqual([shown.bag[0].plus_next_stones, shown.bag[0].plus_next_essence], [null, null]);
   assert.deepEqual([shown.stones, shown.raid_lumes, shown.raid_stones, shown.raid_pity], [7, 180, 7, 12]);
   a.send(status);
@@ -881,6 +887,11 @@ test('0.1.101: enhance and raid exchange asks pass; plus, grade, stones, bonus a
   assert.equal(ch.raid.boss_phase, 2);
   assert.equal('junk' in ch.raid, false);
   assert.equal(ch.raid_vote, null);
+  assert.deepEqual(ch.raid_exchange.map((o) => [o.id, o.cost, o.kind]), [['kabuto_dos_sinos', 150, 'piece'], ['fita_do_canal', 40, 'cosmetic']]);
+  // A grade that isn't S/SS/SSS refuses the hero.
+  let bad = a.got.length;
+  a.send({ kind: 'hero', hero: { ...ANA, worn: [{ ...ANA.worn[0], grade: 2 }] } });
+  assert.equal((await a.next('error', bad)).about, 'hero');
   // A plus that isn't a number refuses the hero.
   let after = a.got.length;
   a.send({ kind: 'hero', hero: { ...ANA, worn: [{ ...ANA.worn[0], plus: '<b>5</b>' }] } });
@@ -903,17 +914,21 @@ test('0.1.101: enhance and raid exchange asks pass; plus, grade, stones, bonus a
   a.send({ kind: 'action_result', id: g.id, ok: false, code: 'rule', rule: 'max_plus', text_pt: 'x', text_en: 'y', rev: 2, quote: null });
   assert.equal((await refused).body.rule, 'max_plus');
 
+  // The exchange is done at once by the app, so a new browser waits like a forge confirm.
   offset += 2000;
-  const swap = act(s.cookie, { type: 'forge_quote', ask: { mode: 'raid_exchange', offer: 'kabuto_dos_sinos' } });
+  const young = await act(s.cookie, { type: 'raid_exchange', offer: 'kabuto_dos_sinos' });
+  assert.equal(young.body.code, 'too_new');
+  offset += 11 * 60 * 1000;
+  const swap = act(s.cookie, { type: 'raid_exchange', offer: 'kabuto_dos_sinos' });
   const x = await a.next('action', a.got.indexOf(g) + 1);
-  assert.equal(x.action.ask.offer, 'kabuto_dos_sinos');
-  a.send({ kind: 'action_result', id: x.id, ok: false, code: 'rule', rule: 'not_enough_stones', text_pt: 'x', text_en: 'y', rev: 2, quote: null });
-  assert.equal((await swap).body.rule, 'not_enough_stones');
+  assert.equal(x.action.offer, 'kabuto_dos_sinos');
+  a.send({ kind: 'action_result', id: x.id, ok: false, code: 'rule', rule: 'not_enough_lumes', text_pt: 'x', text_en: 'y', rev: 2, quote: null });
+  assert.equal((await swap).body.rule, 'not_enough_lumes');
 
   // Unknown offers and enhance without a target never reach the app.
   offset += 2000;
   after = a.got.length;
-  assert.equal((await act(s.cookie, { type: 'forge_quote', ask: { mode: 'raid_exchange', offer: 'espada_lendaria' } })).body.code, 'bad_request');
+  assert.equal((await act(s.cookie, { type: 'raid_exchange', offer: 'espada_lendaria' })).body.code, 'bad_request');
   offset += 2000;
   assert.equal((await act(s.cookie, { type: 'forge_quote', ask: { mode: 'enhance' } })).body.code, 'bad_request');
   assert.equal(a.got.slice(after).some((fr) => fr.kind === 'action'), false);

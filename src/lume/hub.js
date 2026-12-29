@@ -275,6 +275,9 @@ export function isAction(action) {
       return CLASSES.includes(action.class);
     case 'forge_quote':
       return isForgeAsk(action.ask);
+    case 'raid_exchange':
+      // Done at once by the app (no quote): the page asks its own "sure?" first.
+      return RAID_OFFERS.includes(action.offer);
     case 'forge_confirm':
       return (
         typeof action.quote_id === 'string' &&
@@ -1274,7 +1277,7 @@ export class Hub {
     // 5. new browser
     const now = this.#now();
     const age = now - session.created_ms;
-    if (action.type === 'forge_confirm' && age < this.#lim.forgeWaitMs) {
+    if ((action.type === 'forge_confirm' || action.type === 'raid_exchange') && age < this.#lim.forgeWaitMs) {
       return refuse('too_new', { prefix, retryAfterMs: this.#lim.forgeWaitMs - age });
     }
     // 6. limits: every window is checked before any is counted
