@@ -60,10 +60,18 @@ export class LumeDb {
       this.#db.exec('ALTER TABLE heroes ADD COLUMN bytes INTEGER NOT NULL DEFAULT 0');
       this.#db.exec('UPDATE heroes SET bytes = COALESCE(LENGTH(CAST(json AS BLOB)), 0)');
     }
+    // The channel's last ranking frame (app 0.1.104), next to its status.
+    const channelColumns = this.#db.prepare('PRAGMA table_info(channels)').all().map((c) => c.name);
+    if (!channelColumns.includes('ranking_json')) this.#db.exec('ALTER TABLE channels ADD COLUMN ranking_json TEXT');
     if (maxPageCount) this.#db.exec(`PRAGMA max_page_count = ${Number(maxPageCount)}`);
     const p = (sql) => this.#db.prepare(sql);
     this.#q = {
       channel: p('SELECT status_json, seen_ms FROM channels WHERE channel = ?'),
+      ranking: p('SELECT ranking_json FROM channels WHERE channel = ?'),
+      saveRanking: p(
+        'INSERT INTO channels (channel, status_json, seen_ms, ranking_json) VALUES (?, NULL, ?, ?) ' +
+          'ON CONFLICT(channel) DO UPDATE SET ranking_json = excluded.ranking_json',
+      ),
       saveChannel: p(
         'INSERT INTO channels (channel, status_json, seen_ms) VALUES (?, ?, ?) ' +
           'ON CONFLICT(channel) DO UPDATE SET status_json = excluded.status_json, seen_ms = excluded.seen_ms',
@@ -142,6 +150,16 @@ export class LumeDb {
 
   saveChannel(channel, status, seenMs) {
     this.#q.saveChannel.run(channel, status == null ? null : JSON.stringify(status), seenMs);
+  }
+
+  /** The channel's last `ranking` (without `kind`), or null. */
+  ranking(channel) {
+    const row = this.#q.ranking.get(channel);
+    return row ? (parse(row.ranking_json) ?? null) : null;
+  }
+
+  saveRanking(channel, ranking, seenMs) {
+    this.#q.saveRanking.run(channel, seenMs, ranking == null ? null : JSON.stringify(ranking));
   }
 
   touchChannel(channel, seenMs) {

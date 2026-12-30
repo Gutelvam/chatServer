@@ -55,6 +55,51 @@ const shape = (fields) => (v) => {
 const NAME = 100;
 const LINE = 300;
 
+// ---- the channel's ranking (app add-chat-game-channel-ranking §7, tasks §9.1) ----
+
+/** The largest `ranking` frame the relay takes (the app measures ≤ 6.6 KB at its biggest). */
+export const RANKING_MAX_BYTES = Math.floor(7.2 * 1024);
+const RANK_ROWS = 20;
+const RANK_WEEKS = 4;
+const RANK_NAME = 25;
+const count = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : no());
+// The app does not cap hero names: a longer one is cut to 25 letters, never the whole frame lost.
+const rankName = (v) => (typeof v === 'string' && !CONTROL.test(v) ? [...v].slice(0, RANK_NAME).join('') : no());
+const heroIdOf = (v) => (isHeroId(v) ? v : no());
+/** `[hero_id, name, class, level, value]`. */
+const rankRow = (v) =>
+  Array.isArray(v) && v.length === 5 ? [heroIdOf(v[0]), rankName(v[1]), id(v[2]), count(v[3]), count(v[4])] : no();
+/** `[hero_id, name, class, value]` (a past week's top 3). */
+const pastRow = (v) =>
+  Array.isArray(v) && v.length === 4 ? [heroIdOf(v[0]), rankName(v[1]), id(v[2]), count(v[3])] : no();
+/** `[position, value, gap, step]` (the step is new in 0.1.104; 3 elements still read). */
+const place = (v) => (Array.isArray(v) && (v.length === 3 || v.length === 4) ? [...v.map(count), 0].slice(0, 4) : no());
+const rankOf = shape({ week: opt(place), season: opt(place), record: opt(place), hidden: opt(bool) });
+
+const rankingShape = (v) => {
+  if (!plain(v) || v.kind !== 'ranking') no();
+  const boards = v.boards;
+  if (!plain(boards)) no();
+  return {
+    season: count(v.season),
+    week: text(10)(v.week),
+    week_start_ms: count(v.week_start_ms ?? 0),
+    week_turns: v.week_turns === undefined ? 'first_live_after_monday' : id(v.week_turns),
+    boards: {
+      week: list(rankRow, RANK_ROWS)(boards.week ?? []),
+      season: list(rankRow, RANK_ROWS)(boards.season ?? []),
+      record: list(rankRow, RANK_ROWS)(boards.record ?? []),
+    },
+    last_weeks: list(
+      (w) => {
+        if (!plain(w)) no();
+        return { week: text(10)(w.week), top: list(pastRow, 3)(w.top) };
+      },
+      RANK_WEEKS,
+    )(v.last_weeks ?? []),
+  };
+};
+
 const item = shape({
   number: opt(num),
   fp: opt(fp),
@@ -156,6 +201,8 @@ const heroShape = shape({
     }),
   ),
   full_set: optNull(shape({ rarity: opt(id), item_level: opt(num) })),
+  // The hero's place on the channel's ranking (app add-chat-game-channel-ranking §7.2).
+  rank: opt((v) => rankOf(v)),
 });
 
 const coresCost = shape({ tier: num, amount: num });
@@ -309,3 +356,5 @@ export const cleanHero = checked(heroShape);
 export const cleanChannel = checked(channelShape);
 /** An `action_result` without `kind`/`id`, or null. */
 export const cleanResult = checked(resultShape);
+/** The channel's `ranking` frame (without `kind`), or null. */
+export const cleanRanking = checked(rankingShape);

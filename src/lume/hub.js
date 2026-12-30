@@ -15,7 +15,7 @@ import {
   slugOf,
   viewerKey,
 } from './ids.js';
-import { cleanChannel, cleanHero, cleanResult } from './shape.js';
+import { RANKING_MAX_BYTES, cleanChannel, cleanHero, cleanRanking, cleanResult } from './shape.js';
 
 // ---------------------------------------------------------------------------------------------
 // Where an unlock may act. The ONE place to change the unlock scope.
@@ -299,6 +299,9 @@ export function isAction(action) {
         /^[A-Za-z0-9_-]{1,64}$/.test(action.quote_id) &&
         (action.typed === undefined || isText(action.typed, 32))
       );
+    case 'rank_visible':
+      // "Aparecer no ranking deste canal" (app add-chat-game-channel-ranking §7.4).
+      return typeof action.visible === 'boolean';
     default:
       return false;
   }
@@ -333,6 +336,8 @@ export class Hub {
   #diskFullUntil = 0;
   windows;
   #timers = [];
+  /** channel → {ranking, json}: the last `ranking` frame (also on disk, for pages while the app is away). */
+  #rankings = new Map();
   /** After close() the database is gone: late socket events do nothing. */
   #closed = false;
 
@@ -656,6 +661,9 @@ export class Hub {
           return this.#onSessionsQuery(app, frame) || bad();
         case 'action_result':
           return this.#onActionResult(app, frame) || bad();
+        case 'ranking':
+          if (data.length > RANKING_MAX_BYTES) return this.#sendApp(app, { kind: 'error', code: 'too_big', about });
+          return this.#onRanking(app, frame) || bad();
         default:
           // Unknown kinds are ignored (design §4).
           return undefined;
@@ -698,6 +706,29 @@ export class Hub {
       seen_ms: now,
     });
     return true;
+  }
+
+  /** The channel's ranking (tasks §9.1): kept per channel and pushed to its open pages. */
+  #onRanking(app, frame) {
+    const ranking = cleanRanking(frame);
+    if (!ranking) return false;
+    const json = JSON.stringify(ranking);
+    // The app sends it again on every hello: the same one is neither written nor pushed again.
+    if (this.#rankingEntry(app.channel)?.json === json) return true;
+    this.#rankings.set(app.channel, { ranking, json });
+    this.#db.saveRanking(app.channel, ranking, this.#now());
+    this.#toChannelPages(app.channel, { kind: 'ranking', channel: app.channel, ranking });
+    return true;
+  }
+
+  #rankingEntry(channel) {
+    let entry = this.#rankings.get(channel);
+    if (entry) return entry;
+    const ranking = this.#db.ranking(channel);
+    if (!ranking) return null;
+    entry = { ranking, json: JSON.stringify(ranking) };
+    this.#rankings.set(channel, entry);
+    return entry;
   }
 
   /** What the relay holds of a hero of this app's channel (cache, else a light read). */
@@ -1126,6 +1157,8 @@ export class Hub {
           status: publicStatus(app?.status ?? saved?.status ?? null),
           hero: r.stored.banned ? null : r.stored.hero,
           banned: r.stored.banned,
+          // The channel's last ranking (app 0.1.104), null before the first.
+          ranking: this.#rankingEntry(r.channel)?.ranking ?? null,
           updated_ms: r.stored.updated_ms,
         });
       }
@@ -1287,8 +1320,11 @@ export class Hub {
     const status = app.status;
     if (!status || !isInt(status.proto, 1)) return refuse('old_app', { prefix });
     if (status.panel_on !== true) return refuse('panel_off', { prefix });
-    if (status.game_on !== true || status.running !== true) return refuse('game_off', { prefix });
-    if (status.live_open !== true) return refuse('live_closed', { prefix });
+    // The ranking switch is the account's own: the app takes it with the game off or no live.
+    if (action.type !== 'rank_visible') {
+      if (status.game_on !== true || status.running !== true) return refuse('game_off', { prefix });
+      if (status.live_open !== true) return refuse('live_closed', { prefix });
+    }
     // 5. new browser
     const now = this.#now();
     const age = now - session.created_ms;

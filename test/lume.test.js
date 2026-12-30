@@ -1004,6 +1004,119 @@ test('0.1.102: class Bell sets reach the page; raid_recast passes, waits when it
   assert.equal(a.got.slice(after).some((fr) => fr.kind === 'action'), false);
 });
 
+/** The app's `ranking` frame (add-chat-game-channel-ranking tasks §9.1). */
+const RANKING = {
+  kind: 'ranking',
+  season: 3,
+  week: '2026-W53',
+  week_start_ms: 1798416000000,
+  week_turns: 'first_live_after_monday',
+  boards: {
+    week: [[ANA.hero_id, 'ana_rpg', 'ninja', 34, 214], [BIA.hero_id, 'Bia', 'samurai', 30, 198]],
+    season: [[BIA.hero_id, 'Bia', 'samurai', 30, 5120], [ANA.hero_id, 'ana_rpg', 'ninja', 34, 4980]],
+    record: [[ANA.hero_id, 'ana_rpg', 'ninja', 34, 63]],
+  },
+  last_weeks: [{ week: '2026-W52', top: [[BIA.hero_id, 'Bia', 'samurai', 198]] }],
+};
+
+test('0.1.104: the ranking is checked, kept per channel, pushed to pages and sent on page open', async () => {
+  await start();
+  const visitor = await page();
+  const a = await app();
+  await heroIn(a, { ...ANA, rank: { week: [1, 214, 0, 0], season: [2, 4980, 140, 1], record: [1, 63, 0, 0], hidden: false } });
+  await until('hero pushed', () => visitor.has('hero').length >= 1);
+  assert.deepEqual(visitor.has('hero').at(-1).hero.rank, {
+    week: [1, 214, 0, 0], season: [2, 4980, 140, 1], record: [1, 63, 0, 0], hidden: false,
+  });
+  // The design's 3-element place still reads (the step is 0).
+  a.send({ kind: 'hero', hero: { ...ANA, rev: ANA.rev + 1, rank: { week: [12, 40, 18], hidden: true } } });
+  await until('hero pushed again', () => visitor.has('hero').length >= 2);
+  assert.deepEqual(visitor.has('hero').at(-1).hero.rank, { week: [12, 40, 18, 0], hidden: true });
+
+  a.send(RANKING);
+  await until('ranking pushed', () => visitor.has('ranking').length >= 1);
+  const pushed = visitor.has('ranking').at(-1);
+  assert.equal(pushed.channel, CH_A);
+  const { kind, ...want } = RANKING;
+  assert.equal(kind, 'ranking');
+  assert.deepEqual(pushed.ranking, want);
+  // The same frame again (the app's hello) is not pushed twice.
+  a.send(RANKING);
+  await sync(a);
+  assert.equal(visitor.has('ranking').length, 1);
+
+  // A page opened later gets it in the viewer payload, by socket and by HTTP.
+  const later = await page(ANA_ACC, { ip: '10.0.0.10' });
+  assert.deepEqual(later.has('viewer').at(-1).channels[0].ranking, want);
+  const http = await api('GET', `/lume/v1/viewer/twitch/${ANA_ACC.user_id}`);
+  assert.deepEqual(http.body.channels[0].ranking, want);
+
+  // Long names are cut to 25 letters, never the whole frame lost.
+  const long = 'ç'.repeat(30);
+  a.send({ ...RANKING, boards: { ...RANKING.boards, week: [[ANA.hero_id, long, 'ninja', 34, 215]] } });
+  await until('long name pushed', () => visitor.has('ranking').length >= 2);
+  assert.equal(visitor.has('ranking').at(-1).ranking.boards.week[0][1], 'ç'.repeat(25));
+
+  // Kept after the app leaves (offline pages still show it).
+  a.socket.close();
+  await until('app gone', () => visitor.has('channel').some((f) => f.online === false));
+  const offline = await page(ANA_ACC, { ip: '10.0.0.11' });
+  assert.equal(offline.has('viewer').at(-1).channels[0].ranking.boards.week[0][4], 215);
+
+  // Bad shapes are refused with bad_frame; nothing reaches pages.
+  const b = await app();
+  const seen = visitor.has('ranking').length;
+  const bads = [
+    { ...RANKING, season: '3' },
+    { ...RANKING, week: '2026-W53-too-long' },
+    { ...RANKING, boards: { ...RANKING.boards, week: Array.from({ length: 21 }, () => RANKING.boards.week[0]) } },
+    { ...RANKING, boards: { ...RANKING.boards, season: [[ANA.hero_id, 'ana', 'ninja', 34]] } },
+    { ...RANKING, boards: { ...RANKING.boards, record: [[ANA.hero_id, 'ana', 'ninja', -1, 63]] } },
+    { ...RANKING, boards: { ...RANKING.boards, record: [['x'.repeat(65), 'ana', 'ninja', 1, 63]] } },
+    { ...RANKING, boards: { ...RANKING.boards, record: [[ANA.hero_id, 'a\u0007', 'ninja', 1, 63]] } },
+    { ...RANKING, boards: { ...RANKING.boards, record: [[ANA.hero_id, 'ana', '<b>', 1, 63]] } },
+    { ...RANKING, last_weeks: Array.from({ length: 5 }, () => RANKING.last_weeks[0]) },
+    { ...RANKING, last_weeks: [{ week: '2026-W52', top: Array.from({ length: 4 }, () => RANKING.last_weeks[0].top[0]) }] },
+  ];
+  for (const bad of bads) {
+    const after = b.got.length;
+    b.send(bad);
+    const error = await b.next('error', after);
+    assert.deepEqual([error.code, error.about], ['bad_frame', 'ranking'], JSON.stringify(bad).slice(0, 120));
+  }
+  // Over 7.2 KB: too_big.
+  const after = b.got.length;
+  b.send({ ...RANKING, pad: 'x'.repeat(7400) });
+  assert.equal((await b.next('error', after)).code, 'too_big');
+  await sync(b);
+  assert.equal(visitor.has('ranking').length, seen);
+});
+
+test('0.1.104: rank_visible passes with the game off and no live, and only as a boolean', async () => {
+  await start();
+  const a = await app();
+  await heroIn(a, ANA, { ...CHANNEL, game_on: false, running: false, live_open: false });
+  const s = await unlock(a);
+  const pending = act(s.cookie, { type: 'rank_visible', visible: false });
+  const f = await a.next('action');
+  assert.deepEqual(f.action, { type: 'rank_visible', visible: false });
+  a.send({
+    kind: 'action_result', id: f.id, ok: true, rev: 2,
+    text_pt: 'Você saiu do ranking deste canal. Continua jogando normalmente.',
+    text_en: "You left this channel's ranking. You keep playing as usual.",
+  });
+  const answer = await pending;
+  assert.equal(answer.status, 200);
+  assert.equal(answer.body.ok, true);
+  // Other actions still need the game and the live.
+  offset += 2000;
+  assert.equal((await act(s.cookie, EQUIP)).body.code, 'game_off');
+  for (const bad of [{ type: 'rank_visible' }, { type: 'rank_visible', visible: 'no' }, { type: 'rank_visible', visible: 1 }]) {
+    offset += 2000;
+    assert.equal((await act(s.cookie, bad)).body.code, 'bad_request');
+  }
+});
+
 // ---------------------------------------------------------------------------------------------
 // Pre-release review fixes (docs-guia/painel-0.1.98.md: C1, M1–M5).
 
