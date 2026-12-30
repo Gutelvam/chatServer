@@ -130,8 +130,14 @@ const item = shape({
   plus: opt(num),
   plus_next_stones: optNull(num),
   plus_next_essence: optNull(num),
-  // Item grades (app add-item-grades): "S" | "SS" | "SSS", null without one.
-  grade: optNull((v) => (v === 'S' || v === 'SS' || v === 'SSS' ? v : no())),
+  // Item grades (app add-item-grades): "S" | "SS" | "SSS", null without one. Apps 0.1.101–0.1.103
+  // send the chat's "[S]": read as "S". Anything else is dropped to null, never the whole hero
+  // (a rejected hero froze its page on the last snapshot).
+  grade: (v) => {
+    if (v === undefined) return undefined;
+    const g = typeof v === 'string' ? v.replace(/^\[(S{1,3})\]$/, '$1') : null;
+    return g === 'S' || g === 'SS' || g === 'SSS' ? g : null;
+  },
   // The class a raid piece or charm is for (add-raid-class-sets: the page's Refundir); else null.
   set_class: optNull(id),
 });

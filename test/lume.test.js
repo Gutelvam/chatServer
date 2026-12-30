@@ -888,11 +888,7 @@ test('0.1.101: enhance and raid exchange asks pass; plus, grade, stones, bonus a
   assert.equal('junk' in ch.raid, false);
   assert.equal(ch.raid_vote, null);
   assert.deepEqual(ch.raid_exchange.map((o) => [o.id, o.cost, o.kind]), [['kabuto_dos_sinos', 150, 'piece'], ['fita_do_canal', 40, 'cosmetic']]);
-  // A grade that isn't S/SS/SSS refuses the hero.
-  let bad = a.got.length;
-  a.send({ kind: 'hero', hero: { ...ANA, worn: [{ ...ANA.worn[0], grade: 2 }] } });
-  assert.equal((await a.next('error', bad)).about, 'hero');
-  // A plus that isn't a number refuses the hero.
+  // A grade that isn't S/SS/SSS is dropped, the hero kept (lume-shape.test.js); a plus that isn't a number refuses the hero.
   let after = a.got.length;
   a.send({ kind: 'hero', hero: { ...ANA, worn: [{ ...ANA.worn[0], plus: '<b>5</b>' }] } });
   assert.equal((await a.next('error', after)).about, 'hero');
