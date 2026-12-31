@@ -232,6 +232,17 @@ const RAID_OFFERS = [
   'pincel_do_badalo', 'eboshi_do_sino', 'robe_dos_sutras', 'sutra_do_sino',
   'pedra', 'fita_do_canal', 'centopeia_calada',
 ];
+/** The bag's cap (app rules.rs INVENTORY_CAP): at most this many picks in one recycle_many. */
+const BAG_CAP = 60;
+const isPickList = (v) => {
+  if (!Array.isArray(v) || v.length < 1 || v.length > BAG_CAP) return false;
+  const seen = new Set();
+  for (const p of v) {
+    if (!isBagRef(p) || p.bag > BAG_CAP || seen.has(p.bag)) return false;
+    seen.add(p.bag);
+  }
+  return true;
+};
 const isTarget = (v) => isBagRef(v) || (v && typeof v === 'object' && SLOTS.includes(v.worn) && isFp(v.fp));
 
 function isForgeAsk(ask) {
@@ -249,6 +260,13 @@ function isForgeAsk(ask) {
       return isBag(ask.bag) && isFp(ask.fp);
     case 'recycle_bulk':
       return ask.upto === 'common' || ask.upto === 'uncommon';
+    case 'recycle_many':
+      // "Selecionar" + "Desfazer" in the Bolsa (owner, 2026-12-31):
+      //   { mode: 'recycle_many', items: [{ bag: 3, fp: '0011223344556677' }, …] }
+      // 1..60 picks (the bag's cap), each a 1-based bag number with its fingerprint, no bag number
+      // twice. The app checks every fingerprint ("changed" if any is stale) and quotes the sum of
+      // each item's own recycle; the quote's `bulk_count` is how many go.
+      return isPickList(ask.items);
     case 'refine':
       return isTarget(ask.target);
     case 'inherit':

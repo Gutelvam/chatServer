@@ -325,6 +325,8 @@ const quoteShape = shape({
   stones_gain: opt(num),
   lumes_cost: opt(num),
   lumes_gain: opt(num),
+  /** How many bag items a recycle_bulk or recycle_many takes (0 for other modes). */
+  bulk_count: opt(num),
   /** The exchange's offer id (raid_exchange) and a cosmetic it gives, if any. */
   offer: opt(id),
   /** A warning the page must show before confirming, e.g. `grade_lost` (inherit from a graded item). */
