@@ -192,6 +192,7 @@ const heroKey = (channel, heroId) => `${channel}\n${heroId}`;
 /** SQLITE_FULL (13), with or without an extended code. */
 const isFull = (error) => (Number(error?.errcode) & 0xff) === 13;
 const isInt = (v, min = 0) => Number.isSafeInteger(v) && v >= min;
+const ACH_FRAMES = ['bronze', 'prata', 'ouro', 'cristal', 'platina', 'diamante'];
 const isText = (v, max) => typeof v === 'string' && v.length <= max;
 
 /** What pages see of a channel's status: no `kind`, no `english`. */
@@ -320,6 +321,12 @@ export function isAction(action) {
     case 'rank_visible':
       // "Aparecer no ranking deste canal" (app add-chat-game-channel-ranking §7.4).
       return typeof action.visible === 'boolean';
+    case 'ach_equip': {
+      // Conquistas (app add-chat-game-achievements §7): a title and/or a name frame, "" = none.
+      const title = action.title === undefined || action.title === '' || (typeof action.title === 'string' && /^[a-z0-9_]{1,40}$/.test(action.title));
+      const frame = action.frame === undefined || ['', ...ACH_FRAMES].includes(action.frame);
+      return title && frame && (action.title !== undefined || action.frame !== undefined);
+    }
     default:
       return false;
   }
@@ -1338,8 +1345,9 @@ export class Hub {
     const status = app.status;
     if (!status || !isInt(status.proto, 1)) return refuse('old_app', { prefix });
     if (status.panel_on !== true) return refuse('panel_off', { prefix });
-    // The ranking switch is the account's own: the app takes it with the game off or no live.
-    if (action.type !== 'rank_visible') {
+    // The ranking switch and the title/frame are the account's own: the app takes them with the
+    // game off or no live.
+    if (action.type !== 'rank_visible' && action.type !== 'ach_equip') {
       if (status.game_on !== true || status.running !== true) return refuse('game_off', { prefix });
       if (status.live_open !== true) return refuse('live_closed', { prefix });
     }

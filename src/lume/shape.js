@@ -152,6 +152,51 @@ const account = (v) => {
   return out;
 };
 
+// ---- Conquistas (app add-chat-game-achievements §7, 0.1.105) ----
+
+const ACH_MOST = 80;
+const FRAMES = ['bronze', 'prata', 'ouro', 'cristal', 'platina', 'diamante'];
+const frameId = (v) => (FRAMES.includes(v) ? v : no());
+/** A worn title or frame: an id, or "" for none. */
+const idOrNone = (v) => (v === '' ? '' : id(v));
+/** `[tier, value, day]`, or `[tier, value]` on a compact hero: whole numbers ≥ 0. */
+const achEntry = (v) => (Array.isArray(v) && (v.length === 2 || v.length === 3) ? v.map(count) : no());
+/** Sparse: only the achievements earned or with progress (a missing id is tier 0 on the page). */
+const achList = (v) => {
+  if (!plain(v)) no();
+  const keys = Object.keys(v);
+  if (keys.length > ACH_MOST) no();
+  const out = {};
+  for (const k of keys) out[id(k)] = achEntry(v[k]);
+  return out;
+};
+const achShape = shape({
+  v: opt((v) => (typeof v === 'string' && /^[0-9a-f]{8}$/.test(v) ? v : no())),
+  n: opt(count),
+  of: opt(count),
+  tiers: opt(count),
+  title: opt(idOrNone),
+  title_pt: optNull(text(NAME)),
+  title_en: optNull(text(NAME)),
+  frame: opt((v) => (v === '' ? '' : frameId(v))),
+  frames: opt(list(frameId, FRAMES.length)),
+  next_frame: optNull(frameId),
+  next_frame_in: optNull(count),
+  titles: opt(list(id, ACH_MOST)),
+  a: opt(achList),
+  new: opt(list(id, 8)),
+});
+/** A strange `ach` is dropped, never the whole hero (a rejected hero froze its page, 0.1.101–0.1.103). */
+const soft = (f) => (v) => {
+  if (v === undefined) return undefined;
+  try {
+    return f(v);
+  } catch (error) {
+    if (error instanceof Bad) return undefined;
+    throw error;
+  }
+};
+
 const heroShape = shape({
   hero_id: (v) => (isHeroId(v) ? v : no()),
   season: (v) => (Number.isSafeInteger(v) && v >= 0 ? v : no()),
@@ -209,6 +254,8 @@ const heroShape = shape({
   full_set: optNull(shape({ rarity: opt(id), item_level: opt(num) })),
   // The hero's place on the channel's ranking (app add-chat-game-channel-ranking §7.2).
   rank: opt((v) => rankOf(v)),
+  // Conquistas (app 0.1.105): the page shows its tab only when this is here.
+  ach: soft(achShape),
 });
 
 const coresCost = shape({ tier: num, amount: num });
@@ -291,6 +338,12 @@ const channelShape = shape({
   raid: optNull(raidState),
   // What the Lumes exchange sells (fixed costs; page action raid_exchange).
   raid_exchange: opt(list(raidOffer, 16)),
+  // Conquistas: how many of this season's heroes have each, whole percents (dropped if strange).
+  ach_pct: soft(orNull((v) => {
+    const out = numbers(ACH_MOST)(v);
+    for (const x of Object.values(out)) if (x < 0 || x > 100) no();
+    return out;
+  })),
   forge_catalog: opt((v) => {
     if (!plain(v) || Object.keys(v).length > 8) no();
     const out = {};

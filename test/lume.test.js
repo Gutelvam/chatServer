@@ -1113,6 +1113,35 @@ test('0.1.104: rank_visible passes with the game off and no live, and only as a 
   }
 });
 
+test('0.1.105: ach_equip passes with the game off and no live; only a title id, a frame colour or ""', async () => {
+  await start();
+  const a = await app();
+  await heroIn(a, ANA, { ...CHANNEL, game_on: false, running: false, live_open: false });
+  const s = await unlock(a);
+  for (const ok of [{ type: 'ach_equip', title: 'records_1' }, { type: 'ach_equip', frame: 'prata' }, { type: 'ach_equip', title: '', frame: '' }]) {
+    offset += 2000;
+    const after = a.got.length;
+    const pending = act(s.cookie, ok);
+    const f = await a.next('action', after);
+    assert.deepEqual(f.action, ok);
+    a.send({ kind: 'action_result', id: f.id, ok: true, rev: 2, text_pt: 'Pronto.', text_en: 'Done.' });
+    const answer = await pending;
+    assert.equal(answer.status, 200);
+    assert.equal(answer.body.ok, true);
+  }
+  for (const bad of [
+    { type: 'ach_equip' },
+    { type: 'ach_equip', title: '<b>' },
+    { type: 'ach_equip', title: 'x'.repeat(41) },
+    { type: 'ach_equip', title: 3 },
+    { type: 'ach_equip', frame: 'gold' },
+    { type: 'ach_equip', frame: null },
+  ]) {
+    offset += 2000;
+    assert.equal((await act(s.cookie, bad)).body.code, 'bad_request', JSON.stringify(bad));
+  }
+});
+
 // ---------------------------------------------------------------------------------------------
 // Pre-release review fixes (docs-guia/painel-0.1.98.md: C1, M1–M5).
 

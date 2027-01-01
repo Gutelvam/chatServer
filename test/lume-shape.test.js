@@ -1,7 +1,7 @@
 // The hero shape the relay keeps (shape.js cleanHero).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cleanHero } from '../src/lume/shape.js';
+import { cleanChannel, cleanHero } from '../src/lume/shape.js';
 
 const hero = (grade) => ({
   hero_id: 'h-1',
@@ -31,4 +31,54 @@ test('grades: "S" kept, the chat\'s "[S]" read as "S", a strange one dropped, ne
     assert.equal(h.attributes.vit.points, 70);
   }
   assert.equal('grade' in cleanHero(hero(undefined)).bag[0], false);
+});
+
+// Conquistas (app 0.1.105 achievements.rs hero_json): sparse `a`, compact heroes without days.
+const ACH = {
+  v: '89f64238', n: 3, of: 54, tiers: 4, title: 'records_1', title_pt: 'Recordista', title_en: 'Record Holder',
+  frame: '', frames: [], next_frame: 'bronze', next_frame_in: 6, titles: ['records_1', 'centopeia_calada'],
+  a: { first_light: [1, 0, 20450], level: [1, 18, 20451], omamori: [0, 4], bosses: [2, 143] },
+  new: ['level'],
+};
+
+test('ach: kept as sent; a missing ach stays missing (app 0.1.104 -> no Conquistas tab)', () => {
+  assert.deepEqual(cleanHero({ ...hero(null), ach: ACH }).ach, ACH);
+  assert.equal('ach' in cleanHero(hero(null)), false);
+});
+
+test('ach: a strange one is dropped, never the whole hero', () => {
+  for (const bad of [
+    'x',
+    [],
+    { ...ACH, a: { level: [1, -1, 3] } },
+    { ...ACH, a: { level: [1] } },
+    { ...ACH, a: { level: [1, 2, 3, 4] } },
+    { ...ACH, a: { '<b>': [1, 0] } },
+    { ...ACH, a: Object.fromEntries(Array.from({ length: 81 }, (_, i) => [`a${i}`, [1, 0]])) },
+    { ...ACH, frame: 'gold' },
+    { ...ACH, frames: ['bronze', 'x'] },
+    { ...ACH, title: '<script>' },
+    { ...ACH, title_pt: 'a\u0007' },
+    { ...ACH, new: Array.from({ length: 9 }, () => 'level') },
+    { ...ACH, v: 'nothex!!' },
+  ]) {
+    const h = cleanHero({ ...hero(null), ach: bad });
+    assert.ok(h, JSON.stringify(bad).slice(0, 80));
+    assert.equal('ach' in h, false, JSON.stringify(bad).slice(0, 80));
+    assert.equal(h.attributes.vit.points, 70);
+  }
+  // Unknown ach fields: only numbers and booleans pass (shape's rule); texts never.
+  const h = cleanHero({ ...hero(null), ach: { ...ACH, extra: 1, html: '<b>' } });
+  assert.equal(h.ach.extra, 1);
+  assert.equal('html' in h.ach, false);
+});
+
+test('ach_pct on the channel: whole percents kept; a strange one dropped, never the channel', () => {
+  assert.deepEqual(cleanChannel({ proto: 1, ach_pct: { level: 64, first_light: 100 } }).ach_pct, { level: 64, first_light: 100 });
+  assert.equal('ach_pct' in cleanChannel({ proto: 1 }), false);
+  for (const bad of ['x', { level: 101 }, { level: -1 }, { '<b>': 3 }, { level: '3' }]) {
+    const c = cleanChannel({ proto: 1, ach_pct: bad });
+    assert.ok(c, JSON.stringify(bad));
+    assert.equal('ach_pct' in c, false, JSON.stringify(bad));
+  }
 });
