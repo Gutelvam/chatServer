@@ -55,6 +55,75 @@ const shape = (fields) => (v) => {
 const NAME = 100;
 const LINE = 300;
 
+// ---- Loja Estilo and the Santuário (app add-gold-essence-sinks §9, 0.1.105) ----
+
+const STYLE_MOST = 64;
+const STYLE_KINDS = ['title', 'name_color', 'frame', 'trail', 'style_aura', 'skin'];
+const BONUSES = ['fury', 'wall', 'breath'];
+const styleKind = (v) => (STYLE_KINDS.includes(v) ? v : no());
+const bonusId = (v) => (BONUSES.includes(v) ? v : no());
+const hexColour = (v) => (typeof v === 'string' && /^#[0-9a-f]{6}$/.test(v) ? v : no());
+const whole = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : no());
+/** Only the fields named: no unknown number passes (never a money price next to the gold one). */
+const exact = (fields) => {
+  const f = shape(fields);
+  return (v) => {
+    const out = f(v);
+    for (const k of Object.keys(out)) if (!Object.hasOwn(fields, k)) delete out[k];
+    return out;
+  };
+};
+/** One piece of the channel's `style_catalog`: gold + Essência only. */
+const styleDef = exact({
+  id,
+  kind: styleKind,
+  tier: (v) => (v === 1 || v === 2 || v === 3 ? v : no()),
+  gold: whole,
+  essence: whole,
+  name_pt: text(NAME),
+  name_en: text(NAME),
+  color: opt(hexColour),
+  gradient: opt(list(hexColour, 4, 2)),
+  motif: opt(id),
+  sold: opt(bool),
+  class: opt(id),
+  min_level: opt(whole),
+  gives: opt(id),
+});
+/** The hero's Estilo: owned and worn ids (the kind comes from the catalogue). */
+const styleShape = exact({
+  owned: list(id, STYLE_MOST),
+  worn: opt(
+    exact({
+      title: optNull(id),
+      name_color: optNull(id),
+      frame: optNull(id),
+      trail: optNull(id),
+      style_aura: optNull(id),
+      skins: opt(list(id, 8)),
+    }),
+  ),
+  skin_now: optNull(id),
+});
+/** An offering line: the hero's name (cut to 24 letters, never the whole frame lost) and the gold. */
+const offerRow = exact({ hero: (v) => (typeof v === 'string' && !CONTROL.test(v) ? [...v].slice(0, 24).join('') : no()), gold: whole });
+/** The channel's `shrine` (≤ 1 KB): pot, goal, next blessing, last and top offerings, milestones. */
+const shrineShape = exact({
+  gold: whole,
+  size: whole,
+  goal: whole,
+  next: bonusId,
+  waiting: bool,
+  silent: bool,
+  blessing: optNull(bonusId),
+  recent: list(offerRow, 3),
+  top: list(offerRow, 3),
+  blessings: whole,
+  milestone: whole,
+  milestone_next: optNull(whole),
+  devoto_at: opt(whole),
+});
+
 // ---- the channel's ranking (app add-chat-game-channel-ranking §7, tasks §9.1) ----
 
 /** The largest `ranking` frame the relay takes (the app measures ≤ 6.6 KB at its biggest). */
@@ -252,6 +321,13 @@ const heroShape = shape({
     }),
   ),
   full_set: optNull(shape({ rarity: opt(id), item_level: opt(num) })),
+  // Loja Estilo (app 0.1.105): the page shows its tab only when this is here; a strange one is
+  // dropped alone. The Essência cap and the Santuário's numbers are flat.
+  style: soft(styleShape),
+  essence_cap: soft(whole),
+  essence_lost_live: soft(whole),
+  shrine_offered: soft(whole),
+  devoto: soft(bool),
   // The hero's place on the channel's ranking (app add-chat-game-channel-ranking §7.2).
   rank: opt((v) => rankOf(v)),
   // Conquistas (app 0.1.105): the page shows its tab only when this is here.
@@ -344,6 +420,9 @@ const channelShape = shape({
     for (const x of Object.values(out)) if (x < 0 || x > 100) no();
     return out;
   })),
+  // Loja Estilo's pieces and the Santuário card (app 0.1.105; each dropped alone if strange).
+  style_catalog: soft(list(styleDef, STYLE_MOST)),
+  shrine: soft(orNull(shrineShape)),
   forge_catalog: opt((v) => {
     if (!plain(v) || Object.keys(v).length > 8) no();
     const out = {};
@@ -366,6 +445,9 @@ const channelShape = shape({
 
 const quoteShape = shape({
   quote_id: opt((v) => (typeof v === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(v) ? v : no())),
+  // Loja Estilo (mode "style"): the piece and its price fingerprint, sent back with style_buy.
+  item: opt(id),
+  fp: opt(fp),
   expires_in_ms: opt(num),
   mode: opt(id),
   // Refundir (add-raid-class-sets): the class it goes to and whether it is one of the free ones.

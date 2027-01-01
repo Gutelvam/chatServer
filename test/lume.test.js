@@ -1497,3 +1497,29 @@ test('M5: the channel ceiling is high but still there', async () => {
   for (let i = 0; i < 4; i += 1) await claim(`x${i}`, `50000${i}`, { platform: 'kick', user_id: `80${i}` });
   assert.equal(await claim('x9', '599999', { platform: 'kick', user_id: '899' }), 'rate_limited');
 });
+
+test('0.1.105: style_* pass to the app; style_buy waits like a forge confirm, the quote and wear do not', async () => {
+  await start();
+  const a = await app();
+  await heroIn(a);
+  const s = await unlock(a);
+  const pass = async (action) => {
+    offset += 2000;
+    const after = a.got.length;
+    const pending = act(s.cookie, action);
+    const f = await a.next('action', after);
+    assert.deepEqual(f.action, action);
+    a.send({ kind: 'action_result', id: f.id, ok: true, rev: 2, text_pt: 'Pronto.', text_en: 'Done.' });
+    assert.equal((await pending).status, 200);
+  };
+  await pass({ type: 'style_quote', item: 'color_jade' });
+  await pass({ type: 'style_wear', item: 'title_lamina_firme' });
+  await pass({ type: 'style_off', kind: 'name_color' });
+  offset += 2000;
+  const buy = { type: 'style_buy', item: 'color_jade', fp: '0123456789abcdef' };
+  assert.equal((await act(s.cookie, buy)).body.code, 'too_new');
+  offset += 11 * 60 * 1000;
+  await pass(buy);
+  offset += 2000;
+  assert.equal((await act(s.cookie, { type: 'style_buy', item: 'color_jade', fp: 'nope' })).body.code, 'bad_request');
+});

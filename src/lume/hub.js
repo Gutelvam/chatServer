@@ -193,6 +193,8 @@ const heroKey = (channel, heroId) => `${channel}\n${heroId}`;
 const isFull = (error) => (Number(error?.errcode) & 0xff) === 13;
 const isInt = (v, min = 0) => Number.isSafeInteger(v) && v >= min;
 const ACH_FRAMES = ['bronze', 'prata', 'ouro', 'cristal', 'platina', 'diamante'];
+const STYLE_KINDS = ['title', 'name_color', 'frame', 'trail', 'style_aura', 'skin'];
+const isStyleId = (v) => typeof v === 'string' && /^[a-z0-9_]{1,48}$/.test(v) && v !== '__proto__';
 const isText = (v, max) => typeof v === 'string' && v.length <= max;
 
 /** What pages see of a channel's status: no `kind`, no `english`. */
@@ -327,6 +329,15 @@ export function isAction(action) {
       const frame = action.frame === undefined || ['', ...ACH_FRAMES].includes(action.frame);
       return title && frame && (action.title !== undefined || action.frame !== undefined);
     }
+    // Loja Estilo (app add-gold-essence-sinks §9): a catalogue id; the purchase carries the quote's
+    // price fingerprint (the app refuses `changed` if the price moved). Gold + Essência only.
+    case 'style_quote':
+    case 'style_wear':
+      return isStyleId(action.item);
+    case 'style_buy':
+      return isStyleId(action.item) && isFp(action.fp) && (action.wear === undefined || typeof action.wear === 'boolean');
+    case 'style_off':
+      return STYLE_KINDS.includes(action.kind);
     default:
       return false;
   }
@@ -1357,6 +1368,7 @@ export class Hub {
     const spends =
       action.type === 'forge_confirm' ||
       action.type === 'raid_exchange' ||
+      action.type === 'style_buy' ||
       (action.type === 'raid_recast' && action.quote !== true);
     if (spends && age < this.#lim.forgeWaitMs) {
       return refuse('too_new', { prefix, retryAfterMs: this.#lim.forgeWaitMs - age });
