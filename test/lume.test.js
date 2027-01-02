@@ -1142,6 +1142,56 @@ test('0.1.105: ach_equip passes with the game off and no live; only a title id, 
   }
 });
 
+test('0.1.105: forge_quote fuse passes as { slot } or base + 1..9 distinct bag picks; the quote keeps gold and used', async () => {
+  await start();
+  const a = await app();
+  await heroIn(a, ANA, CHANNEL);
+  const s = await unlock(a);
+  const fp = (n) => n.toString(16).padStart(16, '0');
+  const picks = (...bags) => bags.map((bag) => ({ bag, fp: fp(bag) }));
+  const oks = [
+    { mode: 'fuse', slot: 'helm' },
+    { mode: 'fuse', base: { worn: 'helm', fp: fp(99) }, with: picks(2, 5, 7, 9) },
+    { mode: 'fuse', base: { bag: 3, fp: fp(3) }, with: picks(1) },
+    { mode: 'fuse', base: { bag: 3, fp: fp(3) }, with: picks(1, 2, 4, 5, 6, 7, 8, 9, 10) },
+  ];
+  for (const ask of oks) {
+    offset += 2000;
+    const after = a.got.length;
+    const pending = act(s.cookie, { type: 'forge_quote', ask });
+    const f = await a.next('action', after);
+    assert.deepEqual(f.action.ask, ask);
+    const piece = { number: 2, fp: fp(2), slot: 'helm', rarity: 'legendary', grade: 'S', raid: 1, item_level: 80, plus: 2 };
+    a.send({
+      kind: 'action_result', id: f.id, ok: true, text_pt: 'ok', text_en: 'ok', rev: 2,
+      quote: {
+        quote_id: 'q_f', expires_in_ms: 60000, mode: 'fuse', essence_cost: 2000, gold_cost: 10000, stones_gain: 3, bulk_count: 4,
+        result: { ...piece, grade: 'SS' }, target: piece, used: [piece, piece, piece, piece], needs_typed: 'FUNDIR',
+        balance_after: { essence: 500, stones: 9, gold: 1234, cores: [0, 0, 0] },
+      },
+    });
+    const q = (await pending).body.quote;
+    assert.deepEqual([q.gold_cost, q.used.length, q.used[0].raid, q.result.grade, q.balance_after.gold, q.needs_typed], [10000, 4, 1, 'SS', 1234, 'FUNDIR']);
+  }
+  for (const ask of [
+    { mode: 'fuse' },
+    { mode: 'fuse', slot: 'boots' },
+    { mode: 'fuse', slot: 'helm', base: { bag: 3, fp: fp(3) }, with: picks(1) },
+    { mode: 'fuse', base: { bag: 3, fp: fp(3) } },
+    { mode: 'fuse', base: { bag: 3, fp: fp(3) }, with: [] },
+    { mode: 'fuse', base: { bag: 3, fp: fp(3) }, with: picks(1, 2, 4, 5, 6, 7, 8, 9, 10, 11) },
+    { mode: 'fuse', base: { bag: 3, fp: fp(3) }, with: picks(1, 1) },
+    { mode: 'fuse', base: { bag: 3, fp: fp(3) }, with: picks(1, 3) },
+    { mode: 'fuse', base: { worn: 'boots', fp: fp(3) }, with: picks(1) },
+    { mode: 'fuse', base: { bag: 3, fp: 'x' }, with: picks(1) },
+    { mode: 'fuse', base: { bag: 3, fp: fp(3) }, with: [{ bag: 0, fp: fp(1) }] },
+    { mode: 'fuse', base: { bag: 3, fp: fp(3) }, with: [{ worn: 'helm', fp: fp(1) }] },
+  ]) {
+    offset += 2000;
+    assert.equal((await act(s.cookie, { type: 'forge_quote', ask })).body.code, 'bad_request', JSON.stringify(ask));
+  }
+});
+
 // ---------------------------------------------------------------------------------------------
 // Pre-release review fixes (docs-guia/painel-0.1.98.md: C1, M1–M5).
 

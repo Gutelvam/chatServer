@@ -209,6 +209,8 @@ const item = shape({
   },
   // The class a raid piece or charm is for (add-raid-class-sets: the page's Refundir); else null.
   set_class: optNull(id),
+  // The raid a raid piece or charm comes from (Fusão, app 0.1.105); absent on other items.
+  raid: opt(num),
 });
 
 const attribute = shape({ points: opt(num), next_cost: optNull(num), cap: opt(num) });
@@ -265,6 +267,20 @@ const soft = (f) => (v) => {
     throw error;
   }
 };
+
+// ---- Fusão (app 0.1.105): 5 pieces of one grade -> 1 of the next ----
+
+const gradeId = (v) => (v === 'S' || v === 'SS' || v === 'SSS' ? v : no());
+const fusionRecipe = shape({
+  raid: num,
+  grade_in: gradeId,
+  grade_out: gradeId,
+  rarity: id,
+  pieces: num,
+  gold: num,
+  essence: num,
+  same_slot: bool,
+});
 
 const heroShape = shape({
   hero_id: (v) => (isHeroId(v) ? v : no()),
@@ -332,6 +348,8 @@ const heroShape = shape({
   rank: opt((v) => rankOf(v)),
   // Conquistas (app 0.1.105): the page shows its tab only when this is here.
   ach: soft(achShape),
+  // Fusão (app 0.1.105): the recipes that are on; the page shows the mode only when this is here.
+  fusion: soft(list(fusionRecipe, 4)),
 });
 
 const coresCost = shape({ tier: num, amount: num });
@@ -456,6 +474,7 @@ const quoteShape = shape({
   cores_cost: optNull(coresCost),
   essence_gain: opt(num),
   cores_gain: opt(num),
+  gold_cost: opt(num),
   stones_cost: opt(num),
   stones_gain: opt(num),
   lumes_cost: opt(num),
@@ -469,8 +488,10 @@ const quoteShape = shape({
   result: optNull(item),
   source: optNull(item),
   target: optNull(item),
+  /** Fusão: the bag items the fuse uses up (with their numbers). */
+  used: optNull(list(item, 9)),
   needs_typed: optNull(text(32)),
-  balance_after: optNull(shape({ essence: opt(num), cores: opt(list(num, 3)), stones: opt(num), raid_lumes: opt(num) })),
+  balance_after: optNull(shape({ essence: opt(num), cores: opt(list(num, 3)), stones: opt(num), raid_lumes: opt(num), gold: opt(num) })),
 });
 
 const resultShape = shape({

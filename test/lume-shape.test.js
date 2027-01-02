@@ -1,7 +1,7 @@
 // The hero shape the relay keeps (shape.js cleanHero).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cleanChannel, cleanHero } from '../src/lume/shape.js';
+import { cleanChannel, cleanHero, cleanResult } from '../src/lume/shape.js';
 
 const hero = (grade) => ({
   hero_id: 'h-1',
@@ -81,4 +81,50 @@ test('ach_pct on the channel: whole percents kept; a strange one dropped, never 
     assert.ok(c, JSON.stringify(bad));
     assert.equal('ach_pct' in c, false, JSON.stringify(bad));
   }
+});
+
+// Fusão (app 0.1.105): hero.fusion lists the recipes that are on; raid pieces carry `raid`.
+const FUSION = [{ raid: 1, grade_in: 'S', grade_out: 'SS', rarity: 'legendary', pieces: 5, gold: 10000, essence: 2000, same_slot: true }];
+
+test('fusion: kept as sent; a missing fusion stays missing (older app -> no Fusão)', () => {
+  const h = cleanHero({ ...hero('S'), fusion: FUSION });
+  assert.deepEqual(h.fusion, FUSION);
+  assert.equal('fusion' in cleanHero(hero('S')), false);
+  assert.deepEqual(cleanHero({ ...hero('S'), fusion: [] }).fusion, []);
+  const r = cleanHero({ ...hero('S'), bag: [{ fp: '2d13c98716bd9973', slot: 'helm', rarity: 'legendary', grade: 'S', raid: 1 }] });
+  assert.equal(r.bag[0].raid, 1);
+});
+
+test('fusion: a strange one is dropped, never the whole hero', () => {
+  const f = FUSION[0];
+  for (const bad of [
+    'x',
+    {},
+    [{ ...f, grade_in: 'A' }],
+    [{ ...f, grade_out: '[SS]' }],
+    [{ ...f, rarity: '<b>' }],
+    [{ ...f, gold: '10000' }],
+    [{ ...f, same_slot: 1 }],
+    [{ ...f, raid: undefined }],
+    [{ ...f, pieces: undefined }],
+    Array.from({ length: 5 }, () => f),
+  ]) {
+    const h = cleanHero({ ...hero('S'), fusion: bad });
+    assert.ok(h, JSON.stringify(bad).slice(0, 80));
+    assert.equal('fusion' in h, false, JSON.stringify(bad).slice(0, 80));
+    assert.equal(h.attributes.vit.points, 70);
+  }
+});
+
+test('fusion quote: gold_cost, used (<= 9) and balance_after.gold kept', () => {
+  const piece = { number: 2, fp: '2d13c98716bd9973', slot: 'helm', rarity: 'legendary', grade: 'S', raid: 1 };
+  const quote = {
+    quote_id: 'q_1', mode: 'fuse', essence_cost: 2000, gold_cost: 10000, stones_gain: 3, bulk_count: 4,
+    result: { ...piece, grade: 'SS' }, target: piece, used: [piece, piece, piece, piece], needs_typed: 'FUNDIR',
+    balance_after: { essence: 1, stones: 2, gold: 3, cores: [0, 0, 0] },
+  };
+  const r = cleanResult({ ok: true, quote });
+  assert.deepEqual(r.quote, quote);
+  assert.equal(cleanResult({ ok: true, quote: { ...quote, used: Array.from({ length: 10 }, () => piece) } }), null);
+  assert.equal(cleanResult({ ok: true, quote: { ...quote, gold_cost: 'x' } }), null);
 });

@@ -280,6 +280,20 @@ function isForgeAsk(ask) {
       return isTarget(ask.target);
     case 'raid_exchange':
       return RAID_OFFERS.includes(ask.offer);
+    case 'fuse': {
+      // Fusão (app 0.1.105): "Escolher por mim" is { slot } alone (the app picks the base and the
+      // 4); otherwise a base (worn or bag) + 1..9 distinct bag picks, the base's bag not among them.
+      if (ask.base === undefined && ask.with === undefined) return SLOTS.includes(ask.slot);
+      if (ask.slot !== undefined || !isTarget(ask.base)) return false;
+      const w = ask.with;
+      if (!Array.isArray(w) || w.length < 1 || w.length > 9) return false;
+      const seen = new Set(isBagRef(ask.base) ? [ask.base.bag] : []);
+      for (const p of w) {
+        if (!isBagRef(p) || seen.has(p.bag)) return false;
+        seen.add(p.bag);
+      }
+      return true;
+    }
     default:
       return false;
   }
